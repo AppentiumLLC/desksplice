@@ -1,8 +1,6 @@
-mod config;
-mod session;
-
 use clap::{Parser, Subcommand, ValueEnum};
-use config::{AppConfig, TrustedPeer};
+use onedesktop_daemon::config::{AppConfig, TrustedPeer};
+use onedesktop_daemon::session;
 use onedesktop_media::{DecodedFrame, ViewerConfig, decode_frame, run_viewer};
 use onedesktop_net::{DeviceIdentity, IncomingStream, LanDiscovery, QuicClient, QuicServer};
 use onedesktop_platform::primary_display;

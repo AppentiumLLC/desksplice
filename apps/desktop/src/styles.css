@@ -8,6 +8,7 @@
   --accent: #3b82f6;
   --accent-hover: #2563eb;
   --ok: #22c55e;
+  --danger: #dc2626;
 }
 
 * {
@@ -24,11 +25,11 @@ body {
 }
 
 .app {
-  max-width: 1040px;
+  max-width: 1080px;
   margin: 0 auto;
-  padding: 20px;
+  padding: 18px;
   display: grid;
-  gap: 16px;
+  gap: 14px;
 }
 
 .header {
@@ -39,6 +40,13 @@ body {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 12px;
+  gap: 12px;
+}
+
+.title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .header h1 {
@@ -46,15 +54,37 @@ body {
   font-weight: 600;
 }
 
+.pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #21262d;
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+
+.pill.ok {
+  background: #052e16;
+  color: #4ade80;
+  border-color: #166534;
+}
+
+.pill.active {
+  background: #172554;
+  color: #93c5fd;
+  border-color: #1d4ed8;
+}
+
 .meta {
   font-size: 12px;
   color: var(--muted);
+  margin-top: 2px;
 }
 
 .grid {
   display: grid;
-  grid-template-columns: 1.3fr 1fr;
-  gap: 16px;
+  grid-template-columns: 1.15fr 1fr;
+  gap: 14px;
 }
 
 .card {
@@ -64,21 +94,21 @@ body {
   padding: 16px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .card h2 {
-  font-size: 14px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--muted);
   text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.05em;
 }
 
 .canvas {
   display: grid;
-  grid-template-columns: 1fr 1.2fr 1fr;
-  grid-template-rows: 90px 120px 90px;
+  grid-template-columns: 1fr 1.25fr 1fr;
+  grid-template-rows: 84px 112px 84px;
   gap: 8px;
   align-items: center;
   justify-items: center;
@@ -116,7 +146,7 @@ body {
   color: var(--text);
 }
 
-.slot:hover:not(.local) {
+.slot.selected:not(.local) {
   border-color: var(--accent);
 }
 
@@ -124,7 +154,7 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 10px 12px;
+  padding: 9px 12px;
   background: #0d1117;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -135,6 +165,14 @@ body {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.window-list {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  max-height: 220px;
+  overflow-y: auto;
 }
 
 button {
@@ -161,6 +199,10 @@ button.secondary:hover {
   background: #30363d;
 }
 
+button.danger {
+  background: var(--danger);
+}
+
 .form {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -179,6 +221,6 @@ select {
 
 .status {
   font-size: 12px;
-  color: var(--muted);
+  color: #93c5fd;
   min-height: 18px;
 }

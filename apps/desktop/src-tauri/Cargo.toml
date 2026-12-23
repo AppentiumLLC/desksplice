@@ -7,8 +7,10 @@ edition = "2024"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+onedesktop-daemon = { path = "../../../crates/daemon" }
+onedesktop-net = { path = "../../../crates/net" }
 onedesktop-platform = { path = "../../../crates/platform" }
 onedesktop-protocol = { path = "../../../crates/protocol" }
 serde = { version = "1", features = ["derive"] }
-tauri = { version = "2", features = [] }
-toml = "0.8"
+tauri = { version = "2", features = ["tray-icon"] }
+tokio = { version = "1", features = ["full"] }
