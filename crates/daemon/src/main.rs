@@ -1,11 +1,14 @@
+mod config;
 mod session;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use config::{AppConfig, TrustedPeer};
 use onedesktop_media::{DecodedFrame, ViewerConfig, decode_frame, run_viewer};
-use onedesktop_net::{DeviceIdentity, LanDiscovery, QuicClient, QuicServer};
+use onedesktop_net::{DeviceIdentity, IncomingStream, LanDiscovery, QuicClient, QuicServer};
 use onedesktop_platform::primary_display;
 use onedesktop_protocol::{ControlMessage, DeviceId, InputEvent, OsKind, PeerInfo, ScreenEdge};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
@@ -79,6 +82,20 @@ enum Command {
         #[arg(long)]
         borderless: bool,
     },
+    SendFile {
+        addr: SocketAddr,
+        path: PathBuf,
+        #[arg(long)]
+        fingerprint: Option<String>,
+    },
+    Trust {
+        name: String,
+        addr: SocketAddr,
+        fingerprint: String,
+        #[arg(long, value_enum, default_value_t = EdgeArg::Right)]
+        peer_edge: EdgeArg,
+    },
+    Peers,
 }
 
 fn default_device_name() -> String {
@@ -128,7 +145,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fps,
             quality,
             borderless,
-        } => run_view(&rt, addr, fingerprint, window, fps, quality, borderless)?,
+        } => {
+            let fp = fingerprint.or_else(|| AppConfig::load().find_by_addr(addr).map(|p| p.fingerprint.clone()));
+            run_view(&rt, addr, fp, window, fps, quality, borderless)?;
+        }
+        Command::SendFile {
+            addr,
+            path,
+            fingerprint,
+        } => {
+            let fp = fingerprint.or_else(|| AppConfig::load().find_by_addr(addr).map(|p| p.fingerprint.clone()));
+            rt.block_on(run_send_file(addr, path, fp))?;
+        }
+        Command::Trust {
+            name,
+            addr,
+            fingerprint,
+            peer_edge,
+        } => {
+            let mut cfg = AppConfig::load();
+            cfg.upsert_peer(TrustedPeer {
+                name: name.clone(),
+                addr,
+                fingerprint,
+                edge: peer_edge.into(),
+            });
+            cfg.save()?;
+            info!("saved trusted peer '{name}' ({addr}) to {}", AppConfig::path().display());
+        }
+        Command::Peers => {
+            let cfg = AppConfig::load();
+            for p in cfg.peers {
+                println!("{} | {} | {:?} | {}", p.name, p.addr, p.edge, p.fingerprint);
+            }
+        }
     }
     Ok(())
 }
@@ -269,7 +319,7 @@ fn run_view(
             }
         });
 
-        let Ok(mut video_rx) = input.accept_video_receiver().await else {
+        let Ok(IncomingStream::Video(mut video_rx)) = input.accept_stream().await else {
             error!("failed to accept video stream");
             return;
         };
@@ -294,5 +344,22 @@ fn run_view(
         frame_rx,
         input_tx,
     )?;
+    Ok(())
+}
+
+async fn run_send_file(
+    addr: SocketAddr,
+    path: PathBuf,
+    fingerprint: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let session = QuicClient::connect(addr, fingerprint).await?;
+    let (mut control, input) = session.split();
+    let info = build_local_peer_info(DeviceId::random(), default_device_name());
+    control.send(&ControlMessage::Hello(info)).await?;
+    let meta = input.send_file(&path).await?;
+    info!("sent '{}' ({} bytes) to {addr}", meta.name, meta.size);
+    // Keep connection open briefly until QUIC flushes the final stream frames.
+    control.send(&ControlMessage::Ping(1)).await?;
+    let _ = control.recv().await;
     Ok(())
 }

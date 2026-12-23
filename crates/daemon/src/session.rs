@@ -1,5 +1,6 @@
+use crate::config::AppConfig;
 use onedesktop_media::{capture_primary_screen, capture_window, list_windows};
-use onedesktop_net::{InputChannel, PeerSession};
+use onedesktop_net::{IncomingStream, InputChannel, PeerSession};
 use onedesktop_platform::{
     CaptureEvent, CaptureHandle, SystemClipboard, SystemInputInjector, primary_display,
     start_input_capture,
@@ -93,6 +94,21 @@ pub async fn run_peer_session(
     let mut remote_cursor: Option<(i32, i32, ScreenEdge)> = None;
     let mut stream_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut clip_tick = tokio::time::interval(Duration::from_millis(CLIPBOARD_POLL_MS));
+
+    let file_input = input.clone();
+    let _file_task = tokio::spawn(async move {
+        let dest = AppConfig::downloads_dir();
+        while let Ok(stream) = file_input.accept_stream().await {
+            if let IncomingStream::File(mut rx) = stream {
+                match rx.save_to_dir(&dest).await {
+                    Ok((meta, path)) => {
+                        info!("received file '{}' ({} bytes) -> {}", meta.name, meta.size, path.display());
+                    }
+                    Err(err) => warn!("file receive failed: {err}"),
+                }
+            }
+        }
+    });
 
     loop {
         tokio::select! {

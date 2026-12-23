@@ -1,16 +1,21 @@
 use crate::identity::{DeviceIdentity, PeerCertVerifier};
 use bytes::Bytes;
 use onedesktop_protocol::{
-    ControlMessage, InputEvent, ProtocolError, VideoFrameHeader, decode_datagram, encode_datagram,
-    encode_frame,
+    ControlMessage, FileMeta, InputEvent, ProtocolError, VideoFrameHeader, decode_datagram,
+    encode_datagram, encode_frame,
 };
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const ALPN_ONEDESKTOP: &[u8] = b"onedesktop/1";
+const STREAM_TAG_VIDEO: u8 = 1;
+const STREAM_TAG_FILE: u8 = 2;
+const FILE_CHUNK_BYTES: usize = 64 * 1024;
 
 #[allow(deprecated)]
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -35,6 +40,8 @@ pub enum NetError {
     Datagram(#[from] quinn::SendDatagramError),
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtocolError),
+    #[error("unknown stream tag: {0}")]
+    UnknownStream(u8),
     #[error("no peer connected")]
     Closed,
 }
@@ -106,6 +113,49 @@ impl VideoReceiver {
     }
 }
 
+pub enum IncomingStream {
+    Video(VideoReceiver),
+    File(FileReceiver),
+}
+
+pub struct FileReceiver {
+    recv: RecvStream,
+}
+
+impl FileReceiver {
+    pub async fn save_to_dir(&mut self, dest_dir: &Path) -> Result<(FileMeta, PathBuf), NetError> {
+        let mut len_buf = [0u8; 4];
+        self.recv.read_exact(&mut len_buf).await?;
+        let meta_len = u32::from_be_bytes(len_buf) as usize;
+        if meta_len > onedesktop_protocol::codec::MAX_FRAME_BYTES {
+            return Err(NetError::Protocol(ProtocolError::FrameTooLarge(meta_len)));
+        }
+        let mut meta_bytes = vec![0u8; meta_len];
+        self.recv.read_exact(&mut meta_bytes).await?;
+        let meta: FileMeta = decode_datagram(&meta_bytes)?;
+
+        // Strip any directory components so a peer cannot write outside dest_dir.
+        let safe_name = Path::new(&meta.name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("received-file");
+        tokio::fs::create_dir_all(dest_dir).await?;
+        let target = dest_dir.join(safe_name);
+        let mut file = tokio::fs::File::create(&target).await?;
+
+        let mut remaining = meta.size;
+        let mut buf = vec![0u8; FILE_CHUNK_BYTES];
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            self.recv.read_exact(&mut buf[..to_read]).await?;
+            file.write_all(&buf[..to_read]).await?;
+            remaining -= to_read as u64;
+        }
+        file.flush().await?;
+        Ok((meta, target))
+    }
+}
+
 #[derive(Clone)]
 pub struct InputChannel {
     connection: Connection,
@@ -124,13 +174,47 @@ impl InputChannel {
     }
 
     pub async fn open_video_sender(&self) -> Result<VideoSender, NetError> {
-        let send = self.connection.open_uni().await?;
+        let mut send = self.connection.open_uni().await?;
+        send.write_all(&[STREAM_TAG_VIDEO]).await?;
         Ok(VideoSender { send })
     }
 
-    pub async fn accept_video_receiver(&self) -> Result<VideoReceiver, NetError> {
-        let recv = self.connection.accept_uni().await?;
-        Ok(VideoReceiver { recv })
+    pub async fn send_file(&self, path: &Path) -> Result<FileMeta, NetError> {
+        let mut file = tokio::fs::File::open(path).await?;
+        let size = file.metadata().await?.len();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let meta = FileMeta { name, size };
+
+        let mut send = self.connection.open_uni().await?;
+        send.write_all(&[STREAM_TAG_FILE]).await?;
+        let meta_frame = encode_frame(&meta)?;
+        send.write_all(&meta_frame).await?;
+
+        let mut buf = vec![0u8; FILE_CHUNK_BYTES];
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            send.write_all(&buf[..n]).await?;
+        }
+        let _ = send.finish();
+        Ok(meta)
+    }
+
+    pub async fn accept_stream(&self) -> Result<IncomingStream, NetError> {
+        let mut recv = self.connection.accept_uni().await?;
+        let mut tag = [0u8; 1];
+        recv.read_exact(&mut tag).await?;
+        match tag[0] {
+            STREAM_TAG_VIDEO => Ok(IncomingStream::Video(VideoReceiver { recv })),
+            STREAM_TAG_FILE => Ok(IncomingStream::File(FileReceiver { recv })),
+            other => Err(NetError::UnknownStream(other)),
+        }
     }
 }
 
@@ -196,7 +280,9 @@ impl QuicServer {
     pub async fn accept(&self) -> Result<PeerSession, NetError> {
         let incoming = self.endpoint.accept().await.ok_or(NetError::Closed)?;
         let connection = incoming.await?;
-        let (send, recv) = connection.accept_bi().await?;
+        let (send, mut recv) = connection.accept_bi().await?;
+        let mut magic = [0u8; 3];
+        recv.read_exact(&mut magic).await?;
         Ok(PeerSession {
             control: ControlChannel { send, recv },
             input: InputChannel { connection },
@@ -231,7 +317,9 @@ impl QuicClient {
         endpoint.set_default_client_config(client_config);
 
         let connection = endpoint.connect(addr, "onedesktop.local")?.await?;
-        let (send, recv) = connection.open_bi().await?;
+        let (mut send, recv) = connection.open_bi().await?;
+        // Flush a 3-byte magic so the peer's accept_bi() completes immediately.
+        send.write_all(b"OD1").await?;
         Ok(PeerSession {
             control: ControlChannel { send, recv },
             input: InputChannel { connection },
@@ -278,5 +366,48 @@ mod tests {
         assert_eq!(hello, ControlMessage::Hello(peer));
         assert_eq!(input, InputEvent::MouseMove { dx: 12, dy: -5 });
         assert_eq!(reply, ControlMessage::Pong(42));
+    }
+
+    #[tokio::test]
+    async fn streams_file_over_quic() {
+        let identity = DeviceIdentity::generate("file-host").unwrap();
+        let fingerprint = identity.fingerprint.clone();
+        let server = QuicServer::bind("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let src_dir = std::env::temp_dir().join(format!("onedesktop-src-{}", uuid_suffix()));
+        let dst_dir = std::env::temp_dir().join(format!("onedesktop-dst-{}", uuid_suffix()));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_file = src_dir.join("hello.txt");
+        std::fs::write(&src_file, b"onedesktop file payload").unwrap();
+
+        let dst_clone = dst_dir.clone();
+        let server_task = tokio::spawn(async move {
+            let session = server.accept().await.unwrap();
+            let (_control, input) = session.split();
+            let IncomingStream::File(mut rx) = input.accept_stream().await.unwrap() else {
+                panic!("expected file stream");
+            };
+            let saved = rx.save_to_dir(&dst_clone).await.unwrap();
+            drop(server);
+            saved
+        });
+
+        let client = QuicClient::connect(addr, Some(fingerprint)).await.unwrap();
+        let (_control, input) = client.split();
+        let sent_meta = input.send_file(&src_file).await.unwrap();
+        let (recv_meta, saved_path) = server_task.await.unwrap();
+
+        assert_eq!(sent_meta, recv_meta);
+        assert_eq!(std::fs::read(&saved_path).unwrap(), b"onedesktop file payload");
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    fn uuid_suffix() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     }
 }

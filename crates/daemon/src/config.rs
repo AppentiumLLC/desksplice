@@ -1,0 +1,83 @@
+use onedesktop_protocol::ScreenEdge;
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrustedPeer {
+    pub name: String,
+    pub addr: SocketAddr,
+    pub fingerprint: String,
+    pub edge: ScreenEdge,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppConfig {
+    pub peers: Vec<TrustedPeer>,
+}
+
+impl AppConfig {
+    pub fn path() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("onedesktop").join("config.toml")
+    }
+
+    pub fn downloads_dir() -> PathBuf {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|h| PathBuf::from(h).join("Downloads").join("OneDesktop"))
+            .unwrap_or_else(|| PathBuf::from("OneDesktopDownloads"))
+    }
+
+    pub fn load() -> Self {
+        let path = Self::path();
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        toml::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, toml::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    pub fn upsert_peer(&mut self, peer: TrustedPeer) {
+        if let Some(existing) = self.peers.iter_mut().find(|p| p.name == peer.name) {
+            *existing = peer;
+        } else {
+            self.peers.push(peer);
+        }
+    }
+
+    pub fn find_by_addr(&self, addr: SocketAddr) -> Option<&TrustedPeer> {
+        self.peers.iter().find(|p| p.addr == addr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_toml_config() {
+        let mut cfg = AppConfig::default();
+        cfg.upsert_peer(TrustedPeer {
+            name: "win-pc".into(),
+            addr: "192.168.1.50:41820".parse().unwrap(),
+            fingerprint: "AA:BB:CC".into(),
+            edge: ScreenEdge::Right,
+        });
+        let raw = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: AppConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(cfg, parsed);
+    }
+}
