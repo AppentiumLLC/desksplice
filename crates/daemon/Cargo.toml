@@ -1,0 +1,18 @@
+[package]
+name = "onedesktop-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "onedesktopd"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+onedesktop-net = { path = "../net" }
+onedesktop-platform = { path = "../platform" }
+onedesktop-protocol = { path = "../protocol" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

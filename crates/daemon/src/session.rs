@@ -1,0 +1,226 @@
+use onedesktop_net::PeerSession;
+use onedesktop_platform::{
+    CaptureEvent, CaptureHandle, SystemClipboard, SystemInputInjector, primary_display,
+    start_input_capture,
+};
+use onedesktop_protocol::{ControlMessage, DisplayRect, InputEvent, PeerInfo, ScreenEdge};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+const EDGE_INSET: i32 = 8;
+const CLIPBOARD_POLL_MS: u64 = 300;
+
+pub fn check_edge_cross(
+    display: DisplayRect,
+    edge: ScreenEdge,
+    x: i32,
+    y: i32,
+    dx: i32,
+    dy: i32,
+) -> Option<f32> {
+    let right = display.x + display.width as i32 - 1;
+    let bottom = display.y + display.height as i32 - 1;
+    match edge {
+        ScreenEdge::Right if x >= right - 1 && dx > 0 => {
+            Some(((y - display.y) as f32 / display.height as f32).clamp(0.0, 1.0))
+        }
+        ScreenEdge::Left if x <= display.x + 1 && dx < 0 => {
+            Some(((y - display.y) as f32 / display.height as f32).clamp(0.0, 1.0))
+        }
+        ScreenEdge::Bottom if y >= bottom - 1 && dy > 0 => {
+            Some(((x - display.x) as f32 / display.width as f32).clamp(0.0, 1.0))
+        }
+        ScreenEdge::Top if y <= display.y + 1 && dy < 0 => {
+            Some(((x - display.x) as f32 / display.width as f32).clamp(0.0, 1.0))
+        }
+        _ => None,
+    }
+}
+
+pub fn entry_point(display: DisplayRect, edge: ScreenEdge, normalized_pos: f32) -> (i32, i32) {
+    let pos = normalized_pos.clamp(0.0, 1.0);
+    let max_x = display.x + display.width as i32 - 1;
+    let max_y = display.y + display.height as i32 - 1;
+    match edge {
+        ScreenEdge::Left => (
+            (display.x + EDGE_INSET).min(max_x),
+            display.y + (pos * display.height as f32) as i32,
+        ),
+        ScreenEdge::Right => (
+            (max_x - EDGE_INSET).max(display.x),
+            display.y + (pos * display.height as f32) as i32,
+        ),
+        ScreenEdge::Top => (
+            display.x + (pos * display.width as f32) as i32,
+            (display.y + EDGE_INSET).min(max_y),
+        ),
+        ScreenEdge::Bottom => (
+            display.x + (pos * display.width as f32) as i32,
+            (max_y - EDGE_INSET).max(display.y),
+        ),
+    }
+}
+
+pub async fn run_peer_session(
+    session: PeerSession,
+    local_info: PeerInfo,
+    peer_edge: ScreenEdge,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (mut control, input) = session.split();
+    control.send(&ControlMessage::Hello(local_info)).await?;
+
+    let local_display = primary_display();
+    let mut clipboard = SystemClipboard::new().ok();
+    let mut last_clipboard = clipboard
+        .as_mut()
+        .and_then(|cb| cb.get_text().ok())
+        .unwrap_or_default();
+    let mut injector = SystemInputInjector::new().ok();
+
+    let (capture_handle, mut capture_rx): (Option<CaptureHandle>, mpsc::UnboundedReceiver<CaptureEvent>) =
+        match start_input_capture() {
+            Ok((handle, rx)) => (Some(handle), rx),
+            Err(err) => {
+                warn!("input capture unavailable ({err}); running in receive-only mode");
+                let (_tx, rx) = mpsc::unbounded_channel();
+                (None, rx)
+            }
+        };
+
+    let mut controlling_remote = false;
+    let mut remote_cursor: Option<(i32, i32, ScreenEdge)> = None;
+    let mut clip_tick = tokio::time::interval(Duration::from_millis(CLIPBOARD_POLL_MS));
+
+    loop {
+        tokio::select! {
+            _ = clip_tick.tick() => {
+                if let Some(cb) = clipboard.as_mut()
+                    && let Ok(text) = cb.get_text()
+                    && text != last_clipboard
+                {
+                    last_clipboard = text.clone();
+                    control.send(&ControlMessage::ClipboardText(text)).await?;
+                }
+            }
+            Some(cap) = capture_rx.recv() => {
+                match cap {
+                    CaptureEvent::CursorMoved { x, y, dx, dy } if !controlling_remote => {
+                        if let Some(pos) = check_edge_cross(local_display, peer_edge, x, y, dx, dy)
+                            && let Some(handle) = &capture_handle
+                        {
+                            handle.set_grabbed(true);
+                            controlling_remote = true;
+                            info!("entered remote screen via {peer_edge:?} (pos={pos:.2})");
+                            control.send(&ControlMessage::EnterScreen {
+                                edge: peer_edge.opposite(),
+                                normalized_pos: pos,
+                            }).await?;
+                        }
+                    }
+                    CaptureEvent::Input(ev) if controlling_remote => {
+                        if let Err(err) = input.send(&ev) {
+                            warn!("failed to send input datagram: {err}");
+                        }
+                    }
+                    CaptureEvent::EmergencyRelease => {
+                        controlling_remote = false;
+                        info!("emergency release triggered");
+                        control.send(&ControlMessage::LeaveScreen).await?;
+                    }
+                    _ => {}
+                }
+            }
+            msg = control.recv() => {
+                match msg? {
+                    ControlMessage::Hello(peer) => {
+                        info!(
+                            "connected to {} ({:?}, displays={:?})",
+                            peer.name, peer.os, peer.displays
+                        );
+                    }
+                    ControlMessage::EnterScreen { edge, normalized_pos } => {
+                        let (x, y) = entry_point(local_display, edge, normalized_pos);
+                        if let Some(inj) = injector.as_mut() {
+                            let _ = inj.inject(InputEvent::MouseMoveAbs { x, y });
+                        }
+                        remote_cursor = Some((x, y, edge));
+                        info!("remote cursor entered at ({x}, {y}) from {edge:?}");
+                    }
+                    ControlMessage::LeaveScreen => {
+                        if let Some(handle) = &capture_handle {
+                            handle.set_grabbed(false);
+                            let (x, y) = entry_point(local_display, peer_edge, 0.5);
+                            handle.warp_cursor(x, y);
+                        }
+                        controlling_remote = false;
+                        info!("control returned to local screen");
+                    }
+                    ControlMessage::ClipboardText(text) => {
+                        last_clipboard = text.clone();
+                        if let Some(cb) = clipboard.as_mut()
+                            && let Err(err) = cb.set_text(&text)
+                        {
+                            warn!("clipboard write failed: {err}");
+                        }
+                    }
+                    ControlMessage::Ping(seq) => {
+                        control.send(&ControlMessage::Pong(seq)).await?;
+                    }
+                    ControlMessage::Pong(_) => {}
+                }
+            }
+            ev = input.recv() => {
+                let ev = ev?;
+                if let Some(inj) = injector.as_mut()
+                    && let Err(err) = inj.inject(ev.clone())
+                {
+                    warn!("input injection failed: {err}");
+                }
+                if let InputEvent::MouseMove { dx, dy } = ev
+                    && let Some((cx, cy, return_edge)) = remote_cursor
+                {
+                    let max_x = local_display.x + local_display.width as i32 - 1;
+                    let max_y = local_display.y + local_display.height as i32 - 1;
+                    let nx = (cx + dx).clamp(local_display.x, max_x);
+                    let ny = (cy + dy).clamp(local_display.y, max_y);
+                    if check_edge_cross(local_display, return_edge, nx, ny, dx, dy).is_some() {
+                        remote_cursor = None;
+                        control.send(&ControlMessage::LeaveScreen).await?;
+                        info!("handed control back across {return_edge:?}");
+                    } else {
+                        remote_cursor = Some((nx, ny, return_edge));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DISPLAY: DisplayRect = DisplayRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+
+    #[test]
+    fn detects_right_edge_crossing() {
+        assert_eq!(check_edge_cross(DISPLAY, ScreenEdge::Right, 1919, 540, 4, 0), Some(0.5));
+        assert_eq!(check_edge_cross(DISPLAY, ScreenEdge::Right, 1919, 540, -2, 0), None);
+        assert_eq!(check_edge_cross(DISPLAY, ScreenEdge::Right, 1000, 540, 4, 0), None);
+    }
+
+    #[test]
+    fn computes_inset_entry_point() {
+        assert_eq!(entry_point(DISPLAY, ScreenEdge::Left, 0.5), (EDGE_INSET, 540));
+        assert_eq!(
+            entry_point(DISPLAY, ScreenEdge::Right, 0.25),
+            (1919 - EDGE_INSET, 270)
+        );
+    }
+}
