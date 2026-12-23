@@ -1,0 +1,16 @@
+[package]
+name = "onedesktop-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+image.workspace = true
+onedesktop-protocol = { path = "../protocol" }
+pollster.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+xcap.workspace = true

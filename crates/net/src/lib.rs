@@ -4,4 +4,7 @@ pub mod transport;
 
 pub use discovery::{DiscoveredPeer, LanDiscovery};
 pub use identity::DeviceIdentity;
-pub use transport::{NetError, PeerSession, QuicClient, QuicServer};
+pub use transport::{
+    ControlChannel, InputChannel, NetError, PeerSession, QuicClient, QuicServer, VideoReceiver,
+    VideoSender,
+};

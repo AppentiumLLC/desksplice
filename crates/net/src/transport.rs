@@ -1,7 +1,8 @@
 use crate::identity::{DeviceIdentity, PeerCertVerifier};
 use bytes::Bytes;
 use onedesktop_protocol::{
-    ControlMessage, InputEvent, ProtocolError, decode_datagram, encode_datagram, encode_frame,
+    ControlMessage, InputEvent, ProtocolError, VideoFrameHeader, decode_datagram, encode_datagram,
+    encode_frame,
 };
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig};
@@ -63,6 +64,49 @@ impl ControlChannel {
     }
 }
 
+pub struct VideoSender {
+    send: SendStream,
+}
+
+impl VideoSender {
+    pub async fn send_frame(
+        &mut self,
+        header: &VideoFrameHeader,
+        payload: &[u8],
+    ) -> Result<(), NetError> {
+        let header_frame = encode_frame(header)?;
+        self.send.write_all(&header_frame).await?;
+        self.send.write_all(payload).await?;
+        Ok(())
+    }
+}
+
+pub struct VideoReceiver {
+    recv: RecvStream,
+}
+
+impl VideoReceiver {
+    pub async fn recv_frame(&mut self) -> Result<(VideoFrameHeader, Vec<u8>), NetError> {
+        let mut len_buf = [0u8; 4];
+        self.recv.read_exact(&mut len_buf).await?;
+        let header_len = u32::from_be_bytes(len_buf) as usize;
+        if header_len > onedesktop_protocol::codec::MAX_FRAME_BYTES {
+            return Err(NetError::Protocol(ProtocolError::FrameTooLarge(header_len)));
+        }
+        let mut header_bytes = vec![0u8; header_len];
+        self.recv.read_exact(&mut header_bytes).await?;
+        let header: VideoFrameHeader = decode_datagram(&header_bytes)?;
+        let payload_len = header.payload_len as usize;
+        if payload_len > onedesktop_protocol::codec::MAX_FRAME_BYTES * 4 {
+            return Err(NetError::Protocol(ProtocolError::FrameTooLarge(payload_len)));
+        }
+        let mut payload = vec![0u8; payload_len];
+        self.recv.read_exact(&mut payload).await?;
+        Ok((header, payload))
+    }
+}
+
+#[derive(Clone)]
 pub struct InputChannel {
     connection: Connection,
 }
@@ -77,6 +121,16 @@ impl InputChannel {
     pub async fn recv(&self) -> Result<InputEvent, NetError> {
         let datagram = self.connection.read_datagram().await?;
         Ok(decode_datagram(&datagram)?)
+    }
+
+    pub async fn open_video_sender(&self) -> Result<VideoSender, NetError> {
+        let send = self.connection.open_uni().await?;
+        Ok(VideoSender { send })
+    }
+
+    pub async fn accept_video_receiver(&self) -> Result<VideoReceiver, NetError> {
+        let recv = self.connection.accept_uni().await?;
+        Ok(VideoReceiver { recv })
     }
 }
 

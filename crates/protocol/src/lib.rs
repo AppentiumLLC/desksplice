@@ -6,5 +6,5 @@ pub use codec::{ProtocolError, decode_datagram, decode_frame, encode_datagram, e
 pub use layout::LayoutMap;
 pub use messages::{
     ControlMessage, DeviceId, DisplayRect, InputEvent, KeyCode, MouseButton, OsKind, PeerInfo,
-    ScreenEdge,
+    ScreenEdge, VideoCodec, VideoFrameHeader, WindowInfo,
 };

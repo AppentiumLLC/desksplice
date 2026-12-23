@@ -1,10 +1,13 @@
 mod session;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use onedesktop_media::{DecodedFrame, ViewerConfig, decode_frame, run_viewer};
 use onedesktop_net::{DeviceIdentity, LanDiscovery, QuicClient, QuicServer};
 use onedesktop_platform::primary_display;
-use onedesktop_protocol::{DeviceId, OsKind, PeerInfo, ScreenEdge};
+use onedesktop_protocol::{ControlMessage, DeviceId, InputEvent, OsKind, PeerInfo, ScreenEdge};
 use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -58,6 +61,24 @@ enum Command {
         #[arg(long, value_enum, default_value_t = EdgeArg::Right)]
         peer_edge: EdgeArg,
     },
+    Windows {
+        addr: SocketAddr,
+        #[arg(long)]
+        fingerprint: Option<String>,
+    },
+    View {
+        addr: SocketAddr,
+        #[arg(long)]
+        fingerprint: Option<String>,
+        #[arg(long)]
+        window: Option<u32>,
+        #[arg(long, default_value_t = 30)]
+        fps: u8,
+        #[arg(long, default_value_t = 70)]
+        quality: u8,
+        #[arg(long)]
+        borderless: bool,
+    },
 }
 
 fn default_device_name() -> String {
@@ -75,8 +96,7 @@ fn build_local_peer_info(id: DeviceId, name: String) -> PeerInfo {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -85,19 +105,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    let rt = tokio::runtime::Runtime::new()?;
+
     match cli.command {
-        Command::Discover { name, port } => run_discover(name, port).await?,
+        Command::Discover { name, port } => rt.block_on(run_discover(name, port))?,
         Command::Serve {
             port,
             name,
             peer_edge,
-        } => run_serve(port, name, peer_edge.into()).await?,
+        } => rt.block_on(run_serve(port, name, peer_edge.into()))?,
         Command::Connect {
             addr,
             fingerprint,
             name,
             peer_edge,
-        } => run_connect(addr, fingerprint, name, peer_edge.into()).await?,
+        } => rt.block_on(run_connect(addr, fingerprint, name, peer_edge.into()))?,
+        Command::Windows { addr, fingerprint } => rt.block_on(run_list_windows(addr, fingerprint))?,
+        Command::View {
+            addr,
+            fingerprint,
+            window,
+            fps,
+            quality,
+            borderless,
+        } => run_view(&rt, addr, fingerprint, window, fps, quality, borderless)?,
     }
     Ok(())
 }
@@ -163,4 +194,105 @@ async fn run_connect(
     session::run_peer_session(peer_session, local_info, peer_edge)
         .await
         .map_err(|e| -> Box<dyn std::error::Error> { e })
+}
+
+async fn run_list_windows(
+    addr: SocketAddr,
+    fingerprint: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = QuicClient::connect(addr, fingerprint).await?;
+    let info = build_local_peer_info(DeviceId::random(), default_device_name());
+    session.send_control(&ControlMessage::Hello(info)).await?;
+    session.send_control(&ControlMessage::ListWindows).await?;
+
+    loop {
+        match session.recv_control().await? {
+            ControlMessage::WindowList(windows) => {
+                for w in windows {
+                    println!(
+                        "{:>6} | {:<20} | {} ({}x{})",
+                        w.id, w.app, w.title, w.rect.width, w.rect.height
+                    );
+                }
+                break;
+            }
+            ControlMessage::Hello(_) => {}
+            other => info!("ignored control message: {other:?}"),
+        }
+    }
+    Ok(())
+}
+
+fn run_view(
+    rt: &tokio::runtime::Runtime,
+    addr: SocketAddr,
+    fingerprint: Option<String>,
+    window_id: Option<u32>,
+    fps: u8,
+    quality: u8,
+    borderless: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (frame_tx, frame_rx) = watch::channel::<Option<Arc<DecodedFrame>>>(None);
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
+
+    rt.spawn(async move {
+        let session = match QuicClient::connect(addr, fingerprint).await {
+            Ok(s) => s,
+            Err(err) => {
+                error!("connect failed: {err}");
+                return;
+            }
+        };
+        let (mut control, input) = session.split();
+        let info = build_local_peer_info(DeviceId::random(), default_device_name());
+        if control.send(&ControlMessage::Hello(info)).await.is_err() {
+            return;
+        }
+        let req = match window_id {
+            Some(id) => ControlMessage::RequestWindowStream {
+                window_id: id,
+                fps,
+                quality,
+            },
+            None => ControlMessage::RequestScreenStream { fps, quality },
+        };
+        if control.send(&req).await.is_err() {
+            return;
+        }
+
+        let input_sender = input.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = input_rx.recv().await {
+                if input_sender.send(&ev).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let Ok(mut video_rx) = input.accept_video_receiver().await else {
+            error!("failed to accept video stream");
+            return;
+        };
+
+        while let Ok((header, payload)) = video_rx.recv_frame().await {
+            if let Ok(decoded) = decode_frame(header.codec, &payload) {
+                let _ = frame_tx.send(Some(Arc::new(decoded)));
+            }
+        }
+    });
+
+    let title = match window_id {
+        Some(id) => format!("OneDesktop — {addr} (window {id})"),
+        None => format!("OneDesktop — {addr}"),
+    };
+    run_viewer(
+        ViewerConfig {
+            title,
+            borderless,
+            initial_size: (1280, 720),
+        },
+        frame_rx,
+        input_tx,
+    )?;
+    Ok(())
 }

@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+onedesktop-media = { path = "../media" }
 onedesktop-net = { path = "../net" }
 onedesktop-platform = { path = "../platform" }
 onedesktop-protocol = { path = "../protocol" }

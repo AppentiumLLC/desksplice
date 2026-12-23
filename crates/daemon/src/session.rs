@@ -1,4 +1,5 @@
-use onedesktop_net::PeerSession;
+use onedesktop_media::{capture_primary_screen, capture_window, list_windows};
+use onedesktop_net::{InputChannel, PeerSession};
 use onedesktop_platform::{
     CaptureEvent, CaptureHandle, SystemClipboard, SystemInputInjector, primary_display,
     start_input_capture,
@@ -90,6 +91,7 @@ pub async fn run_peer_session(
 
     let mut controlling_remote = false;
     let mut remote_cursor: Option<(i32, i32, ScreenEdge)> = None;
+    let mut stream_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut clip_tick = tokio::time::interval(Duration::from_millis(CLIPBOARD_POLL_MS));
 
     loop {
@@ -164,6 +166,32 @@ pub async fn run_peer_session(
                             warn!("clipboard write failed: {err}");
                         }
                     }
+                    ControlMessage::ListWindows => {
+                        let windows = tokio::task::spawn_blocking(list_windows)
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or_default();
+                        control.send(&ControlMessage::WindowList(windows)).await?;
+                    }
+                    ControlMessage::RequestScreenStream { fps, quality } => {
+                        if let Some(prev) = stream_task.take() {
+                            prev.abort();
+                        }
+                        stream_task = Some(spawn_video_stream(input.clone(), None, fps, quality));
+                    }
+                    ControlMessage::RequestWindowStream { window_id, fps, quality } => {
+                        if let Some(prev) = stream_task.take() {
+                            prev.abort();
+                        }
+                        stream_task = Some(spawn_video_stream(input.clone(), Some(window_id), fps, quality));
+                    }
+                    ControlMessage::StopStream => {
+                        if let Some(prev) = stream_task.take() {
+                            prev.abort();
+                        }
+                    }
+                    ControlMessage::WindowList(_) => {}
                     ControlMessage::Ping(seq) => {
                         control.send(&ControlMessage::Pong(seq)).await?;
                     }
@@ -195,6 +223,43 @@ pub async fn run_peer_session(
             }
         }
     }
+}
+
+fn spawn_video_stream(
+    input: InputChannel,
+    window_id: Option<u32>,
+    fps: u8,
+    quality: u8,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut sender = match input.open_video_sender().await {
+            Ok(s) => s,
+            Err(err) => {
+                warn!("failed to open video stream: {err}");
+                return;
+            }
+        };
+        let period = Duration::from_millis((1000 / u64::from(fps.clamp(1, 60))).max(16));
+        let mut tick = tokio::time::interval(period);
+        info!("started video stream (window={window_id:?}, fps={fps}, quality={quality})");
+
+        loop {
+            tick.tick().await;
+            let frame = tokio::task::spawn_blocking(move || match window_id {
+                Some(id) => capture_window(id, quality),
+                None => capture_primary_screen(quality),
+            })
+            .await;
+
+            let Ok(Ok(encoded)) = frame else {
+                continue;
+            };
+            if let Err(err) = sender.send_frame(&encoded.header, &encoded.payload).await {
+                warn!("video stream stopped: {err}");
+                break;
+            }
+        }
+    })
 }
 
 #[cfg(test)]

@@ -112,12 +112,39 @@ pub enum InputEvent {
     Key { code: KeyCode, pressed: bool },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoCodec {
+    Jpeg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoFrameHeader {
+    pub width: u32,
+    pub height: u32,
+    pub codec: VideoCodec,
+    pub timestamp_ms: u64,
+    pub payload_len: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub id: u32,
+    pub title: String,
+    pub app: String,
+    pub rect: DisplayRect,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello(PeerInfo),
     EnterScreen { edge: ScreenEdge, normalized_pos: f32 },
     LeaveScreen,
     ClipboardText(String),
+    ListWindows,
+    WindowList(Vec<WindowInfo>),
+    RequestScreenStream { fps: u8, quality: u8 },
+    RequestWindowStream { window_id: u32, fps: u8, quality: u8 },
+    StopStream,
     Ping(u64),
     Pong(u64),
 }
