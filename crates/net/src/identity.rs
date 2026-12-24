@@ -2,6 +2,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::sync::Arc;
 
 pub struct DeviceIdentity {
@@ -23,6 +24,25 @@ impl DeviceIdentity {
             key_der,
             fingerprint,
         })
+    }
+
+    pub fn load_or_generate(dir: &Path, common_name: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let cert_path = dir.join("device_cert.der");
+        let key_path = dir.join("device_key.der");
+        if let (Ok(cert_bytes), Ok(key_bytes)) = (std::fs::read(&cert_path), std::fs::read(&key_path)) {
+            let fingerprint = cert_fingerprint(&cert_bytes);
+            return Ok(Self {
+                cert_der: CertificateDer::from(cert_bytes),
+                key_der: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes)),
+                fingerprint,
+            });
+        }
+
+        let generated = Self::generate(common_name)?;
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(&cert_path, generated.cert_der.as_ref())?;
+        std::fs::write(&key_path, generated.key_der.secret_der())?;
+        Ok(generated)
     }
 }
 
@@ -94,5 +114,25 @@ impl ServerCertVerifier for PeerCertVerifier {
             SignatureScheme::RSA_PSS_SHA256,
             SignatureScheme::RSA_PKCS1_SHA256,
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persists_device_identity_across_reloads() {
+        let dir = std::env::temp_dir().join(format!(
+            "onedesktop-id-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let first = DeviceIdentity::load_or_generate(&dir, "test-node").unwrap();
+        let second = DeviceIdentity::load_or_generate(&dir, "test-node").unwrap();
+        assert_eq!(first.fingerprint, second.fingerprint);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

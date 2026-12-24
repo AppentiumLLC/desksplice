@@ -203,7 +203,7 @@ async fn run_serve(
     peer_edge: ScreenEdge,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let device_id = DeviceId::random();
-    let identity = DeviceIdentity::generate(&name)?;
+    let identity = DeviceIdentity::load_or_generate(&AppConfig::dir(), &name)?;
     let addr: SocketAddr = ([0, 0, 0, 0], port).into();
     let server = QuicServer::bind(addr, &identity)?;
 

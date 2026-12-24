@@ -1,4 +1,4 @@
-use crate::{CaptureEvent, CaptureHandle, PlatformError};
+use crate::{CaptureEvent, CaptureHandle, PermissionStatus, PlatformError};
 use onedesktop_protocol::{DisplayRect, InputEvent, KeyCode, MouseButton};
 use std::ffi::c_void;
 use std::ptr;
@@ -92,6 +92,12 @@ unsafe extern "C" {
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGEventGetFlags(event: CGEventRef) -> u64;
+    fn CGPreflightScreenCaptureAccess() -> bool;
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> bool;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -112,6 +118,13 @@ struct TapContext {
     tx: mpsc::UnboundedSender<CaptureEvent>,
     tap_port: CFMachPortRef,
     last_flags: u64,
+}
+
+pub fn check_permissions() -> PermissionStatus {
+    PermissionStatus {
+        accessibility: unsafe { AXIsProcessTrusted() },
+        screen_recording: unsafe { CGPreflightScreenCaptureAccess() },
+    }
 }
 
 pub fn primary_display() -> DisplayRect {

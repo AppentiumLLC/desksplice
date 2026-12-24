@@ -57,6 +57,26 @@ impl CaptureHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct PermissionStatus {
+    pub accessibility: bool,
+    pub screen_recording: bool,
+}
+
+pub fn check_permissions() -> PermissionStatus {
+    #[cfg(target_os = "macos")]
+    {
+        macos::check_permissions()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        PermissionStatus {
+            accessibility: true,
+            screen_recording: true,
+        }
+    }
+}
+
 pub fn primary_display() -> DisplayRect {
     #[cfg(target_os = "macos")]
     {

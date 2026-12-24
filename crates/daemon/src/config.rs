@@ -17,13 +17,17 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    pub fn path() -> PathBuf {
+    pub fn dir() -> PathBuf {
         let base = std::env::var_os("APPDATA")
             .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("onedesktop").join("config.toml")
+        base.join("onedesktop")
+    }
+
+    pub fn path() -> PathBuf {
+        Self::dir().join("config.toml")
     }
 
     pub fn downloads_dir() -> PathBuf {

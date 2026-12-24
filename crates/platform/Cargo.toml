@@ -8,6 +8,7 @@ license.workspace = true
 arboard.workspace = true
 enigo.workspace = true
 onedesktop-protocol = { path = "../protocol" }
+serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

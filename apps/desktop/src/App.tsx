@@ -1,7 +1,13 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 type Edge = "Left" | "Right" | "Top" | "Bottom";
+
+interface PermissionStatus {
+  accessibility: boolean;
+  screen_recording: boolean;
+}
 
 interface LocalStatus {
   device_id: string;
@@ -12,7 +18,8 @@ interface LocalStatus {
   port: number;
   fingerprint: string;
   host_running: boolean;
-  active_peer: string | null;
+  permissions: PermissionStatus;
+  connected_edges: Partial<Record<Edge, string>>;
 }
 
 interface LanPeer {
@@ -46,10 +53,13 @@ export default function App() {
   const [local, setLocal] = useState<LocalStatus | null>(null);
   const [lanPeers, setLanPeers] = useState<LanPeer[]>([]);
   const [peers, setPeers] = useState<TrustedPeer[]>([]);
+  const [selectedPeer, setSelectedPeer] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [addr, setAddr] = useState("");
   const [fingerprint, setFingerprint] = useState("");
   const [edge, setEdge] = useState<Edge>("Right");
+  const [fps, setFps] = useState(30);
+  const [quality, setQuality] = useState(70);
   const [statusMsg, setStatusMsg] = useState("");
   const [windowPicker, setWindowPicker] = useState<{
     peer: TrustedPeer;
@@ -66,6 +76,9 @@ export default function App() {
       setLocal(info);
       setPeers(saved);
       setLanPeers(nearby);
+      if (!selectedPeer && saved.length > 0) {
+        setSelectedPeer(saved[0].name);
+      }
     } catch (err) {
       setStatusMsg(`Refresh error: ${err}`);
     }
@@ -76,6 +89,39 @@ export default function App() {
     const timer = setInterval(refresh, 2500);
     return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        if (event.payload.type !== "drop" || event.payload.paths.length === 0) return;
+        const target = peers.find((p) => p.name === selectedPeer) ?? peers[0];
+        if (!target) {
+          setStatusMsg("Add a computer first before dropping files.");
+          return;
+        }
+        for (const filePath of event.payload.paths) {
+          setStatusMsg(`Sending ${filePath.split(/[\\/]/).pop()} to ${target.name}...`);
+          try {
+            const res = await invoke<string>("send_file_to_peer", {
+              addr: target.addr,
+              path: filePath,
+              fingerprint: target.fingerprint || null,
+            });
+            setStatusMsg(`${res} → ${target.name}`);
+          } catch (err) {
+            setStatusMsg(`File transfer failed: ${err}`);
+          }
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [peers, selectedPeer]);
 
   async function savePeer(e: React.FormEvent) {
     e.preventDefault();
@@ -104,6 +150,7 @@ export default function App() {
       await invoke("save_trusted_peer", {
         peer: { name: lan.name, addr: lan.addr, fingerprint: "", edge },
       });
+      setSelectedPeer(lan.name);
       setStatusMsg(`Added ${lan.name} (${lan.addr}) on ${edge} edge`);
       await refresh();
     } catch (err) {
@@ -142,9 +189,9 @@ export default function App() {
     }
   }
 
-  async function disconnectPeer() {
-    await invoke("disconnect_peer");
-    setStatusMsg("Disconnected input session");
+  async function disconnectEdge(peerEdge: Edge) {
+    await invoke("disconnect_edge", { edge: peerEdge });
+    setStatusMsg(`Disconnected ${peerEdge} edge`);
     await refresh();
   }
 
@@ -154,12 +201,14 @@ export default function App() {
         addr: peer.addr,
         windowId: windowId ?? null,
         borderless,
+        fps,
+        quality,
         fingerprint: peer.fingerprint || null,
       });
       setStatusMsg(
         windowId
           ? `Opened remote window #${windowId} from ${peer.name}`
-          : `Opened live screen viewer for ${peer.name}`,
+          : `Opened live screen viewer for ${peer.name} (${fps} fps)`,
       );
     } catch (err) {
       setStatusMsg(`Viewer failed: ${err}`);
@@ -187,6 +236,9 @@ export default function App() {
   }
 
   const peerAt = (slotEdge: Edge) => peers.find((p) => p.edge === slotEdge);
+  const connectedCount = Object.keys(local?.connected_edges ?? {}).length;
+  const needsPerms =
+    local && (!local.permissions.accessibility || !local.permissions.screen_recording);
 
   return (
     <div className="app">
@@ -197,8 +249,8 @@ export default function App() {
             <span className={`pill ${local?.host_running ? "ok" : ""}`}>
               {local?.host_running ? `Host Online · :${local.port}` : "Starting Host..."}
             </span>
-            {local?.active_peer && (
-              <span className="pill active">Linked: {local.active_peer}</span>
+            {connectedCount > 0 && (
+              <span className="pill active">{connectedCount} Linked</span>
             )}
           </div>
           <div className="meta">
@@ -208,16 +260,45 @@ export default function App() {
           </div>
         </div>
         <div className="peer-actions">
+          <select value={fps} onChange={(e) => setFps(Number(e.target.value))}>
+            <option value={30}>30 FPS</option>
+            <option value={60}>60 FPS</option>
+          </select>
+          <select value={quality} onChange={(e) => setQuality(Number(e.target.value))}>
+            <option value={55}>Fast</option>
+            <option value={70}>Balanced</option>
+            <option value={88}>Sharp</option>
+          </select>
           <button className="secondary" onClick={copyFingerprint}>
             Copy Fingerprint
           </button>
-          {local?.active_peer && (
-            <button className="danger" onClick={disconnectPeer}>
-              Disconnect
-            </button>
-          )}
         </div>
       </header>
+
+      {needsPerms && (
+        <div className="banner">
+          <span>
+            macOS permissions needed for seamless control &amp; screen sharing:
+          </span>
+          <div className="peer-actions">
+            {!local.permissions.accessibility && (
+              <button
+                onClick={() => invoke("open_permission_settings", { kind: "accessibility" })}
+              >
+                Enable Accessibility
+              </button>
+            )}
+            {!local.permissions.screen_recording && (
+              <button
+                className="secondary"
+                onClick={() => invoke("open_permission_settings", { kind: "screen_recording" })}
+              >
+                Enable Screen Recording
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       <div className="grid">
         <section className="card">
@@ -229,10 +310,11 @@ export default function App() {
             </div>
             {EDGE_SLOTS.map(({ edge: slotEdge, gridArea }) => {
               const peer = peerAt(slotEdge);
+              const isLinked = Boolean(local?.connected_edges?.[slotEdge]);
               return (
                 <div
                   key={slotEdge}
-                  className={`slot ${peer ? "occupied" : ""} ${edge === slotEdge ? "selected" : ""}`}
+                  className={`slot ${peer ? "occupied" : ""} ${isLinked ? "linked" : ""} ${edge === slotEdge ? "selected" : ""}`}
                   style={{ gridArea }}
                   onClick={() => setEdge(slotEdge)}
                   onDragOver={(e) => e.preventDefault()}
@@ -243,7 +325,7 @@ export default function App() {
                   }}
                 >
                   <strong>{peer ? peer.name : slotEdge}</strong>
-                  <span>{peer ? peer.addr : "Drop or select"}</span>
+                  <span>{isLinked ? "● Connected" : peer ? peer.addr : "Drop or select"}</span>
                 </div>
               );
             })}
@@ -266,6 +348,10 @@ export default function App() {
             ))
           )}
 
+          <div className="drop-hint">
+            Tip: Drag &amp; drop any file onto this window to send it to{" "}
+            <strong>{selectedPeer ?? "your selected computer"}</strong> (saved to Downloads/OneDesktop).
+          </div>
           <div className="status">{statusMsg}</div>
         </section>
 
@@ -277,23 +363,24 @@ export default function App() {
             </div>
           ) : (
             peers.map((peer) => {
-              const isActive = local?.active_peer === peer.addr;
+              const isActive = local?.connected_edges?.[peer.edge] === peer.addr;
               return (
                 <div
                   key={peer.name}
-                  className="peer-row"
+                  className={`peer-row ${selectedPeer === peer.name ? "selected-row" : ""}`}
                   draggable
+                  onClick={() => setSelectedPeer(peer.name)}
                   onDragStart={(e) => e.dataTransfer.setData("text/plain", peer.name)}
                 >
                   <div>
                     <strong>{peer.name}</strong>
                     <div className="meta">
-                      {peer.addr} · {peer.edge} edge
+                      {peer.addr} · {peer.edge} edge {isActive ? "· ● Live" : ""}
                     </div>
                   </div>
                   <div className="peer-actions">
                     {isActive ? (
-                      <button className="danger" onClick={disconnectPeer}>
+                      <button className="danger" onClick={() => disconnectEdge(peer.edge)}>
                         Disconnect
                       </button>
                     ) : (

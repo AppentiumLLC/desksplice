@@ -1,9 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use onedesktop_daemon::config::{AppConfig, TrustedPeer};
+use onedesktop_daemon::hub::HubController;
 use onedesktop_daemon::session::run_peer_session;
 use onedesktop_net::{DeviceIdentity, LanDiscovery, QuicClient, QuicServer};
-use onedesktop_platform::primary_display;
+use onedesktop_platform::{PermissionStatus, check_permissions, primary_display};
 use onedesktop_protocol::{ControlMessage, DeviceId, OsKind, PeerInfo, ScreenEdge, WindowInfo};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -27,7 +28,8 @@ struct LocalStatus {
     port: u16,
     fingerprint: String,
     host_running: bool,
-    active_peer: Option<String>,
+    permissions: PermissionStatus,
+    connected_edges: HashMap<ScreenEdge, String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -44,8 +46,7 @@ struct AppState {
     fingerprint: String,
     host_running: Arc<Mutex<bool>>,
     lan_peers: Arc<Mutex<HashMap<String, LanPeerDto>>>,
-    active_peer: Arc<Mutex<Option<String>>>,
-    active_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
+    hub: HubController,
     _discovery: Option<LanDiscovery>,
 }
 
@@ -81,7 +82,11 @@ fn locate_viewer_binary() -> PathBuf {
         }
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(root) = manifest_dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+    if let Some(root) = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+    {
         for profile in ["release", "debug"] {
             let candidate = root.join("target").join(profile).join("onedesktopd");
             if candidate.exists() {
@@ -104,7 +109,34 @@ fn get_status(state: State<'_, AppState>) -> LocalStatus {
         port: state.port,
         fingerprint: state.fingerprint.clone(),
         host_running: *state.host_running.lock().unwrap(),
-        active_peer: state.active_peer.lock().unwrap().clone(),
+        permissions: check_permissions(),
+        connected_edges: state.hub.connected_peers(),
+    }
+}
+
+#[tauri::command]
+fn open_permission_settings(kind: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let url = match kind.as_str() {
+            "accessibility" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            }
+            "screen_recording" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+            }
+            _ => "x-apple.systempreferences:com.apple.preference.security",
+        };
+        Command::new("open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = kind;
+        Ok(())
     }
 }
 
@@ -145,28 +177,13 @@ async fn connect_peer(
         .await
         .map_err(|e| format!("connection failed: {e}"))?;
 
-    if let Some(prev) = state.active_task.lock().unwrap().take() {
-        prev.abort();
-    }
-
-    let local_info = local_peer_info(&state);
-    let active_peer = state.active_peer.clone();
-    *active_peer.lock().unwrap() = Some(addr.clone());
-
-    let handle = tauri::async_runtime::spawn(async move {
-        let _ = run_peer_session(session, local_info, edge).await;
-        *active_peer.lock().unwrap() = None;
-    });
-    *state.active_task.lock().unwrap() = Some(handle);
+    state.hub.attach(edge, addr, session);
     Ok(())
 }
 
 #[tauri::command]
-fn disconnect_peer(state: State<'_, AppState>) {
-    if let Some(task) = state.active_task.lock().unwrap().take() {
-        task.abort();
-    }
-    *state.active_peer.lock().unwrap() = None;
+fn disconnect_edge(state: State<'_, AppState>, edge: ScreenEdge) {
+    state.hub.detach(edge);
 }
 
 #[tauri::command]
@@ -234,11 +251,18 @@ fn open_remote_viewer(
     addr: String,
     window_id: Option<u32>,
     borderless: bool,
+    fps: u8,
+    quality: u8,
     fingerprint: Option<String>,
 ) -> Result<(), String> {
     let bin = locate_viewer_binary();
     let mut cmd = Command::new(&bin);
-    cmd.arg("view").arg(&addr);
+    cmd.arg("view")
+        .arg(&addr)
+        .arg("--fps")
+        .arg(fps.clamp(15, 60).to_string())
+        .arg("--quality")
+        .arg(quality.clamp(30, 95).to_string());
     if let Some(id) = window_id {
         cmd.arg("--window").arg(id.to_string());
     }
@@ -256,10 +280,19 @@ fn open_remote_viewer(
 fn main() {
     let device_id = DeviceId::random();
     let name = default_device_name();
-    let identity = DeviceIdentity::generate(&name).expect("failed to generate device identity");
+    let identity = DeviceIdentity::load_or_generate(&AppConfig::dir(), &name)
+        .expect("failed to load or generate device identity");
     let fingerprint = identity.fingerprint.clone();
     let host_running = Arc::new(Mutex::new(false));
     let lan_peers: Arc<Mutex<HashMap<String, LanPeerDto>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    let initial_info = PeerInfo {
+        id: device_id,
+        name: name.clone(),
+        os: OsKind::current(),
+        displays: vec![primary_display()],
+    };
+    let hub = tauri::async_runtime::block_on(async { HubController::start(initial_info) });
 
     let discovery = LanDiscovery::new().ok();
     if let Some(disc) = &discovery {
@@ -324,8 +357,7 @@ fn main() {
         fingerprint,
         host_running,
         lan_peers,
-        active_peer: Arc::new(Mutex::new(None)),
-        active_task: Arc::new(Mutex::new(None)),
+        hub,
         _discovery: discovery,
     };
 
@@ -353,12 +385,13 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            open_permission_settings,
             list_lan_peers,
             list_trusted_peers,
             save_trusted_peer,
             remove_trusted_peer,
             connect_peer,
-            disconnect_peer,
+            disconnect_edge,
             list_remote_windows,
             send_file_to_peer,
             open_remote_viewer

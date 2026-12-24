@@ -3391,6 +3391,7 @@ dependencies = [
  "arboard",
  "enigo",
  "onedesktop-protocol",
+ "serde",
  "thiserror 2.0.24",
  "tokio",
  "windows 0.58.0",

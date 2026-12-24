@@ -247,6 +247,8 @@ fn spawn_video_stream(
     fps: u8,
     quality: u8,
 ) -> tokio::task::JoinHandle<()> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
     tokio::spawn(async move {
         let mut sender = match input.open_video_sender().await {
             Ok(s) => s,
@@ -257,6 +259,7 @@ fn spawn_video_stream(
         };
         let period = Duration::from_millis((1000 / u64::from(fps.clamp(1, 60))).max(16));
         let mut tick = tokio::time::interval(period);
+        let mut last_hash: Option<u64> = None;
         info!("started video stream (window={window_id:?}, fps={fps}, quality={quality})");
 
         loop {
@@ -270,6 +273,14 @@ fn spawn_video_stream(
             let Ok(Ok(encoded)) = frame else {
                 continue;
             };
+            let mut hasher = DefaultHasher::new();
+            encoded.payload.hash(&mut hasher);
+            let hash = hasher.finish();
+            if last_hash == Some(hash) {
+                continue;
+            }
+            last_hash = Some(hash);
+
             if let Err(err) = sender.send_frame(&encoded.header, &encoded.payload).await {
                 warn!("video stream stopped: {err}");
                 break;
