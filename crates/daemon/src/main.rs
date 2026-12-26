@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use onedesktop_daemon::config::{AppConfig, TrustedPeer};
 use onedesktop_daemon::session;
-use onedesktop_media::{DecodedFrame, ViewerConfig, decode_frame, run_viewer};
+use onedesktop_media::{DecodedFrame, StreamDecoder, ViewerConfig, run_viewer};
 use onedesktop_net::{DeviceIdentity, IncomingStream, LanDiscovery, QuicClient, QuicServer};
 use onedesktop_platform::primary_display;
 use onedesktop_protocol::{ControlMessage, DeviceId, InputEvent, OsKind, PeerInfo, ScreenEdge};
@@ -322,8 +322,9 @@ fn run_view(
             return;
         };
 
+        let mut decoder = StreamDecoder::new();
         while let Ok((header, payload)) = video_rx.recv_frame().await {
-            if let Ok(decoded) = decode_frame(header.codec, &payload) {
+            if let Ok(Some(decoded)) = decoder.decode(header.codec, &payload) {
                 let _ = frame_tx.send(Some(Arc::new(decoded)));
             }
         }

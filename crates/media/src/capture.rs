@@ -17,6 +17,8 @@ pub enum MediaError {
     WindowNotFound(u32),
     #[error("viewer error: {0}")]
     Viewer(String),
+    #[error("codec error: {0}")]
+    Codec(String),
 }
 
 pub struct EncodedFrame {
@@ -114,6 +116,35 @@ pub fn encode_rgba_jpeg(
     Ok(EncodedFrame { header, payload })
 }
 
+pub fn capture_primary_screen_rgba() -> Result<DecodedFrame, MediaError> {
+    let monitors = Monitor::all()?;
+    let monitor = monitors
+        .iter()
+        .find(|m| m.is_primary().unwrap_or(false))
+        .or_else(|| monitors.first())
+        .ok_or(MediaError::NoMonitor)?;
+    let rgba = monitor.capture_image()?;
+    Ok(DecodedFrame {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
+    })
+}
+
+pub fn capture_window_rgba(window_id: u32) -> Result<DecodedFrame, MediaError> {
+    let windows = Window::all()?;
+    let win = windows
+        .into_iter()
+        .find(|w| w.id().ok() == Some(window_id))
+        .ok_or(MediaError::WindowNotFound(window_id))?;
+    let rgba = win.capture_image()?;
+    Ok(DecodedFrame {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
+    })
+}
+
 pub fn decode_frame(codec: VideoCodec, payload: &[u8]) -> Result<DecodedFrame, MediaError> {
     match codec {
         VideoCodec::Jpeg => {
@@ -125,6 +156,7 @@ pub fn decode_frame(codec: VideoCodec, payload: &[u8]) -> Result<DecodedFrame, M
                 rgba: rgba.into_raw(),
             })
         }
+        VideoCodec::H264 => Err(MediaError::Codec("use StreamDecoder for H.264".into())),
     }
 }
 

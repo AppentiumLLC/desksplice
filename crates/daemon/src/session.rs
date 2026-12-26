@@ -1,5 +1,7 @@
 use crate::config::AppConfig;
-use onedesktop_media::{capture_primary_screen, capture_window, list_windows};
+use onedesktop_media::{
+    H264StreamEncoder, capture_primary_screen_rgba, capture_window_rgba, list_windows,
+};
 use onedesktop_net::{IncomingStream, InputChannel, PeerSession};
 use onedesktop_platform::{
     CaptureEvent, CaptureHandle, SystemClipboard, SystemInputInjector, primary_display,
@@ -259,27 +261,45 @@ fn spawn_video_stream(
         };
         let period = Duration::from_millis((1000 / u64::from(fps.clamp(1, 60))).max(16));
         let mut tick = tokio::time::interval(period);
+        let mut encoder: Option<H264StreamEncoder> = None;
         let mut last_hash: Option<u64> = None;
-        info!("started video stream (window={window_id:?}, fps={fps}, quality={quality})");
+        info!("started H.264 video stream (window={window_id:?}, fps={fps}, quality={quality})");
 
         loop {
             tick.tick().await;
-            let frame = tokio::task::spawn_blocking(move || match window_id {
-                Some(id) => capture_window(id, quality),
-                None => capture_primary_screen(quality),
+            let raw = tokio::task::spawn_blocking(move || match window_id {
+                Some(id) => capture_window_rgba(id),
+                None => capture_primary_screen_rgba(),
             })
             .await;
 
-            let Ok(Ok(encoded)) = frame else {
+            let Ok(Ok(frame)) = raw else {
                 continue;
             };
             let mut hasher = DefaultHasher::new();
-            encoded.payload.hash(&mut hasher);
+            frame.rgba.hash(&mut hasher);
             let hash = hasher.finish();
             if last_hash == Some(hash) {
                 continue;
             }
             last_hash = Some(hash);
+
+            let enc = match encoder.as_mut() {
+                Some(e) => e,
+                None => match H264StreamEncoder::new(frame.width, frame.height, fps, quality) {
+                    Ok(e) => encoder.insert(e),
+                    Err(err) => {
+                        warn!("H.264 encoder init failed: {err}");
+                        break;
+                    }
+                },
+            };
+
+            let Ok(Some(encoded)) =
+                enc.encode_rgba(frame.width, frame.height, &frame.rgba, fps, quality)
+            else {
+                continue;
+            };
 
             if let Err(err) = sender.send_frame(&encoded.header, &encoded.payload).await {
                 warn!("video stream stopped: {err}");

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 image.workspace = true
 onedesktop-protocol = { path = "../protocol" }
+openh264.workspace = true
 pollster.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
