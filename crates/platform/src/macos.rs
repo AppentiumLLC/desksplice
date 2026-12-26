@@ -60,6 +60,7 @@ const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
 const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
 const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 
 const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
@@ -234,7 +235,9 @@ extern "C" fn event_tap_callback(
 ) -> CGEventRef {
     let ctx = unsafe { &mut *(user_info as *mut TapContext) };
 
-    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
         unsafe { CGEventTapEnable(ctx.tap_port, true) };
         return event;
     }

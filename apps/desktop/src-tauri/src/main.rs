@@ -9,7 +9,7 @@ use onedesktop_protocol::{ControlMessage, DeviceId, OsKind, PeerInfo, ScreenEdge
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
@@ -73,29 +73,59 @@ fn resolve_fingerprint(addr: SocketAddr, explicit: Option<String>) -> Option<Str
         .filter(|s| !s.trim().is_empty())
 }
 
+fn find_sidecar_in(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let os_ok = if cfg!(target_os = "windows") {
+            name.ends_with(".exe")
+        } else {
+            !name.ends_with(".exe")
+        };
+        if path.is_file() && name.starts_with("onedesktopd") && os_ok {
+            return Some(path);
+        }
+    }
+    None
+}
+
 fn locate_viewer_binary() -> PathBuf {
+    const BIN_NAME: &str = if cfg!(target_os = "windows") {
+        "onedesktopd.exe"
+    } else {
+        "onedesktopd"
+    };
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let sibling = dir.join("onedesktopd");
+        let sibling = dir.join(BIN_NAME);
         if sibling.exists() {
             return sibling;
         }
+        if let Some(found) = find_sidecar_in(&dir.join("binaries")) {
+            return found;
+        }
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(found) = find_sidecar_in(&manifest_dir.join("binaries")) {
+        return found;
+    }
     if let Some(root) = manifest_dir
         .parent()
         .and_then(|p| p.parent())
         .and_then(|p| p.parent())
     {
         for profile in ["release", "debug"] {
-            let candidate = root.join("target").join(profile).join("onedesktopd");
+            let candidate = root.join("target").join(profile).join(BIN_NAME);
             if candidate.exists() {
                 return candidate;
             }
         }
     }
-    PathBuf::from("onedesktopd")
+    PathBuf::from(BIN_NAME)
 }
 
 #[tauri::command]
@@ -409,6 +439,13 @@ fn main() {
         };
         *host_flag.lock().unwrap() = true;
         while let Ok(session) = server.accept().await {
+            let peer_ip = session.remote_addr().ip();
+            let edge = AppConfig::load()
+                .peers
+                .into_iter()
+                .find(|p| p.addr.ip() == peer_ip)
+                .map(|p| p.edge)
+                .unwrap_or(ScreenEdge::Left);
             let local_info = PeerInfo {
                 id: device_id,
                 name: host_name.clone(),
@@ -416,7 +453,7 @@ fn main() {
                 displays: vec![primary_display()],
             };
             tauri::async_runtime::spawn(async move {
-                let _ = run_peer_session(session, local_info, ScreenEdge::Left).await;
+                let _ = run_peer_session(session, local_info, edge).await;
             });
         }
     });
@@ -456,6 +493,14 @@ fn main() {
 
     tauri::Builder::default()
         .manage(state)
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && let tauri::WindowEvent::CloseRequested { api, .. } = event
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(|app| {
             let show = MenuItem::with_id(app, "show", "Open OneDesktop", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;

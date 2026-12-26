@@ -78,16 +78,19 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     let msg = wparam.0 as u32;
 
     if msg == WM_MOUSEMOVE {
-        let prev_x = state.last_x.swap(info.pt.x, Ordering::SeqCst);
-        let prev_y = state.last_y.swap(info.pt.y, Ordering::SeqCst);
-        let dx = info.pt.x - prev_x;
-        let dy = info.pt.y - prev_y;
         if is_grabbed {
+            // Returning LRESULT(1) pins the OS cursor, so deltas stay relative to the last ungrabbed point.
+            let dx = info.pt.x - state.last_x.load(Ordering::SeqCst);
+            let dy = info.pt.y - state.last_y.load(Ordering::SeqCst);
             if dx != 0 || dy != 0 {
                 let _ = state.tx.send(CaptureEvent::Input(InputEvent::MouseMove { dx, dy }));
             }
             return LRESULT(1);
         }
+        let prev_x = state.last_x.swap(info.pt.x, Ordering::SeqCst);
+        let prev_y = state.last_y.swap(info.pt.y, Ordering::SeqCst);
+        let dx = info.pt.x - prev_x;
+        let dy = info.pt.y - prev_y;
         let _ = state.tx.send(CaptureEvent::CursorMoved {
             x: info.pt.x,
             y: info.pt.y,

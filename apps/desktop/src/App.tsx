@@ -107,20 +107,20 @@ export default function App() {
         if (event.payload.type !== "drop" || event.payload.paths.length === 0) return;
         const target = peers.find((p) => p.name === selectedPeer) ?? peers[0];
         if (!target) {
-          setStatusMsg("Add a computer first before dropping files.");
+          logEvent("Add a computer first before dropping files.");
           return;
         }
         for (const filePath of event.payload.paths) {
-          setStatusMsg(`Sending ${filePath.split(/[\\/]/).pop()} to ${target.name}...`);
+          logEvent(`Sending ${filePath.split(/[\\/]/).pop()} to ${target.name}...`);
           try {
             const res = await invoke<string>("send_file_to_peer", {
               addr: target.addr,
               path: filePath,
               fingerprint: target.fingerprint || null,
             });
-            setStatusMsg(`${res} → ${target.name}`);
+            logEvent(`${res} → ${target.name}`);
           } catch (err) {
-            setStatusMsg(`File transfer failed: ${err}`);
+            logEvent(`File transfer failed: ${err}`);
           }
         }
       })
@@ -149,10 +149,10 @@ export default function App() {
       setName("");
       setAddr("");
       setFingerprint("");
-      setStatusMsg(`Saved ${name.trim()} on ${edge} edge`);
+      logEvent(`Saved ${name.trim()} on ${edge} edge`);
       await refresh();
     } catch (err) {
-      setStatusMsg(`Save failed: ${err}`);
+      logEvent(`Save failed: ${err}`);
     }
   }
 
@@ -162,47 +162,47 @@ export default function App() {
         peer: { name: lan.name, addr: lan.addr, fingerprint: "", edge, auto_connect: false },
       });
       setSelectedPeer(lan.name);
-      setStatusMsg(`Added ${lan.name} (${lan.addr}) on ${edge} edge`);
+      logEvent(`Added ${lan.name} (${lan.addr}) on ${edge} edge`);
       await refresh();
     } catch (err) {
-      setStatusMsg(`Add failed: ${err}`);
+      logEvent(`Add failed: ${err}`);
     }
   }
 
   async function movePeerToEdge(peer: TrustedPeer, newEdge: Edge) {
     try {
       await invoke("save_trusted_peer", { peer: { ...peer, edge: newEdge } });
-      setStatusMsg(`Moved ${peer.name} to ${newEdge} edge`);
+      logEvent(`Moved ${peer.name} to ${newEdge} edge`);
       await refresh();
     } catch (err) {
-      setStatusMsg(`Move failed: ${err}`);
+      logEvent(`Move failed: ${err}`);
     }
   }
 
   async function removePeer(peerName: string) {
     await invoke("remove_trusted_peer", { name: peerName });
-    setStatusMsg(`Removed ${peerName}`);
+    logEvent(`Removed ${peerName}`);
     await refresh();
   }
 
   async function connectPeer(peer: TrustedPeer) {
-    setStatusMsg(`Connecting to ${peer.name}...`);
+    logEvent(`Connecting to ${peer.name}...`);
     try {
       await invoke("connect_peer", {
         addr: peer.addr,
         edge: peer.edge,
         fingerprint: peer.fingerprint || null,
       });
-      setStatusMsg(`Connected to ${peer.name} — move cursor past ${peer.edge} edge`);
+      logEvent(`Connected to ${peer.name} — move cursor past ${peer.edge} edge`);
       await refresh();
     } catch (err) {
-      setStatusMsg(`Connect failed: ${err}`);
+      logEvent(`Connect failed: ${err}`);
     }
   }
 
   async function disconnectEdge(peerEdge: Edge) {
     await invoke("disconnect_edge", { edge: peerEdge });
-    setStatusMsg(`Disconnected ${peerEdge} edge`);
+    logEvent(`Disconnected ${peerEdge} edge`);
     await refresh();
   }
 
@@ -247,23 +247,23 @@ export default function App() {
   }
 
   async function browseWindows(peer: TrustedPeer) {
-    setStatusMsg(`Fetching open windows from ${peer.name}...`);
+    logEvent(`Fetching open windows from ${peer.name}...`);
     try {
       const windows = await invoke<RemoteWindow[]>("list_remote_windows", {
         addr: peer.addr,
         fingerprint: peer.fingerprint || null,
       });
       setWindowPicker({ peer, windows });
-      setStatusMsg(`Loaded ${windows.length} windows from ${peer.name}`);
+      logEvent(`Loaded ${windows.length} windows from ${peer.name}`);
     } catch (err) {
-      setStatusMsg(`Could not list windows: ${err}`);
+      logEvent(`Could not list windows: ${err}`);
     }
   }
 
   async function copyInvite() {
     if (!local) return;
     await navigator.clipboard.writeText(local.invite_uri || local.fingerprint);
-    setStatusMsg("Copied invite link — paste it on your other computer to pair");
+    logEvent("Copied invite link — paste it on your other computer to pair");
   }
 
   async function pairByInvite(e: React.FormEvent) {
@@ -275,10 +275,10 @@ export default function App() {
         edge,
       });
       setInviteInput("");
-      setStatusMsg(`Paired ${peer.name} (${peer.addr}) on ${edge} edge with auto-connect`);
+      logEvent(`Paired ${peer.name} (${peer.addr}) on ${edge} edge with auto-connect`);
       await refresh();
     } catch (err) {
-      setStatusMsg(`${err}`);
+      logEvent(`${err}`);
     }
   }
 
@@ -562,6 +562,10 @@ export default function App() {
           )}
         </section>
       )}
+
+      <footer className="shortcuts-footer">
+        Release grab: Ctrl+Opt/Alt+Esc · Move seamless window: Alt+Drag · Fullscreen: F11 · Close viewer: Ctrl/Cmd+Alt+Q
+      </footer>
     </div>
   );
 }
