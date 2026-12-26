@@ -167,6 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 addr,
                 fingerprint,
                 edge: peer_edge.into(),
+                auto_connect: false,
             });
             cfg.save()?;
             info!("saved trusted peer '{name}' ({addr}) to {}", AppConfig::path().display());

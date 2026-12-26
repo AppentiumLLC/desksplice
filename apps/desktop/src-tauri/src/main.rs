@@ -1,9 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use onedesktop_daemon::config::{AppConfig, TrustedPeer};
+use onedesktop_daemon::config::{AppConfig, TrustedPeer, decode_invite, encode_invite};
 use onedesktop_daemon::hub::HubController;
 use onedesktop_daemon::session::run_peer_session;
-use onedesktop_net::{DeviceIdentity, LanDiscovery, QuicClient, QuicServer};
+use onedesktop_net::{DeviceIdentity, LanDiscovery, QuicClient, QuicServer, local_lan_ip};
 use onedesktop_platform::{PermissionStatus, check_permissions, primary_display};
 use onedesktop_protocol::{ControlMessage, DeviceId, OsKind, PeerInfo, ScreenEdge, WindowInfo};
 use serde::Serialize;
@@ -27,6 +27,7 @@ struct LocalStatus {
     height: u32,
     port: u16,
     fingerprint: String,
+    invite_uri: String,
     host_running: bool,
     permissions: PermissionStatus,
     connected_edges: HashMap<ScreenEdge, String>,
@@ -100,6 +101,13 @@ fn locate_viewer_binary() -> PathBuf {
 #[tauri::command]
 fn get_status(state: State<'_, AppState>) -> LocalStatus {
     let display = primary_display();
+    let ip = local_lan_ip()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| "127.0.0.1".into());
+    let invite_uri = ip
+        .parse()
+        .map(|addr| encode_invite(&state.name, SocketAddr::new(addr, state.port), &state.fingerprint))
+        .unwrap_or_default();
     LocalStatus {
         device_id: state.device_id.to_string(),
         name: state.name.clone(),
@@ -108,10 +116,28 @@ fn get_status(state: State<'_, AppState>) -> LocalStatus {
         height: display.height,
         port: state.port,
         fingerprint: state.fingerprint.clone(),
+        invite_uri,
         host_running: *state.host_running.lock().unwrap(),
         permissions: check_permissions(),
         connected_edges: state.hub.connected_peers(),
     }
+}
+
+#[tauri::command]
+fn add_from_invite(uri: String, edge: ScreenEdge) -> Result<TrustedPeer, String> {
+    let (name, addr, fingerprint) =
+        decode_invite(&uri).ok_or_else(|| "invalid invite link (expected onedesktop://name@ip:port?fp=...)".to_string())?;
+    let peer = TrustedPeer {
+        name,
+        addr,
+        fingerprint,
+        edge,
+        auto_connect: true,
+    };
+    let mut cfg = AppConfig::load();
+    cfg.upsert_peer(peer.clone());
+    cfg.save().map_err(|e| e.to_string())?;
+    Ok(peer)
 }
 
 #[tauri::command]
@@ -350,6 +376,28 @@ fn main() {
         }
     });
 
+    let auto_hub = hub.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(8));
+        loop {
+            tick.tick().await;
+            let connected = auto_hub.connected_peers();
+            for peer in AppConfig::load().peers {
+                if !peer.auto_connect || connected.contains_key(&peer.edge) {
+                    continue;
+                }
+                let fp = if peer.fingerprint.trim().is_empty() {
+                    None
+                } else {
+                    Some(peer.fingerprint.clone())
+                };
+                if let Ok(session) = QuicClient::connect(peer.addr, fp).await {
+                    auto_hub.attach(peer.edge, peer.addr.to_string(), session);
+                }
+            }
+        }
+    });
+
     let state = AppState {
         device_id,
         name,
@@ -385,6 +433,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            add_from_invite,
             open_permission_settings,
             list_lan_peers,
             list_trusted_peers,

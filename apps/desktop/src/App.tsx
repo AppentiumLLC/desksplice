@@ -17,6 +17,7 @@ interface LocalStatus {
   height: number;
   port: number;
   fingerprint: string;
+  invite_uri: string;
   host_running: boolean;
   permissions: PermissionStatus;
   connected_edges: Partial<Record<Edge, string>>;
@@ -33,6 +34,7 @@ interface TrustedPeer {
   addr: string;
   fingerprint: string;
   edge: Edge;
+  auto_connect: boolean;
 }
 
 interface RemoteWindow {
@@ -57,6 +59,7 @@ export default function App() {
   const [name, setName] = useState("");
   const [addr, setAddr] = useState("");
   const [fingerprint, setFingerprint] = useState("");
+  const [inviteInput, setInviteInput] = useState("");
   const [edge, setEdge] = useState<Edge>("Right");
   const [fps, setFps] = useState(30);
   const [quality, setQuality] = useState(70);
@@ -133,6 +136,7 @@ export default function App() {
           addr: addr.trim(),
           fingerprint: fingerprint.trim(),
           edge,
+          auto_connect: false,
         },
       });
       setName("");
@@ -148,7 +152,7 @@ export default function App() {
   async function addFromLan(lan: LanPeer) {
     try {
       await invoke("save_trusted_peer", {
-        peer: { name: lan.name, addr: lan.addr, fingerprint: "", edge },
+        peer: { name: lan.name, addr: lan.addr, fingerprint: "", edge, auto_connect: false },
       });
       setSelectedPeer(lan.name);
       setStatusMsg(`Added ${lan.name} (${lan.addr}) on ${edge} edge`);
@@ -229,10 +233,33 @@ export default function App() {
     }
   }
 
-  async function copyFingerprint() {
+  async function copyInvite() {
     if (!local) return;
-    await navigator.clipboard.writeText(local.fingerprint);
-    setStatusMsg("Copied device fingerprint to clipboard");
+    await navigator.clipboard.writeText(local.invite_uri || local.fingerprint);
+    setStatusMsg("Copied invite link — paste it on your other computer to pair");
+  }
+
+  async function pairByInvite(e: React.FormEvent) {
+    e.preventDefault();
+    if (!inviteInput.trim()) return;
+    try {
+      const peer = await invoke<TrustedPeer>("add_from_invite", {
+        uri: inviteInput.trim(),
+        edge,
+      });
+      setInviteInput("");
+      setStatusMsg(`Paired ${peer.name} (${peer.addr}) on ${edge} edge with auto-connect`);
+      await refresh();
+    } catch (err) {
+      setStatusMsg(`${err}`);
+    }
+  }
+
+  async function toggleAutoConnect(peer: TrustedPeer) {
+    await invoke("save_trusted_peer", {
+      peer: { ...peer, auto_connect: !peer.auto_connect },
+    });
+    await refresh();
   }
 
   const peerAt = (slotEdge: Edge) => peers.find((p) => p.edge === slotEdge);
@@ -269,8 +296,8 @@ export default function App() {
             <option value={70}>Balanced</option>
             <option value={88}>Sharp</option>
           </select>
-          <button className="secondary" onClick={copyFingerprint}>
-            Copy Fingerprint
+          <button className="secondary" onClick={copyInvite}>
+            Copy Invite Link
           </button>
         </div>
       </header>
@@ -392,6 +419,14 @@ export default function App() {
                     <button className="secondary" onClick={() => browseWindows(peer)}>
                       Windows
                     </button>
+                    <label className="auto-toggle" onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(peer.auto_connect)}
+                        onChange={() => toggleAutoConnect(peer)}
+                      />
+                      Auto
+                    </label>
                     <button className="secondary" onClick={() => removePeer(peer.name)}>
                       ×
                     </button>
@@ -400,6 +435,19 @@ export default function App() {
               );
             })
           )}
+
+          <h2>Quick Pair via Invite Link</h2>
+          <form className="form" onSubmit={pairByInvite}>
+            <input
+              style={{ gridColumn: "1 / -1" }}
+              placeholder="Paste onedesktop://name@ip:41820?fp=..."
+              value={inviteInput}
+              onChange={(e) => setInviteInput(e.target.value)}
+            />
+            <button type="submit" style={{ gridColumn: "1 / -1" }}>
+              Pair &amp; Auto-Connect ({edge} edge)
+            </button>
+          </form>
 
           <h2>Add Manually</h2>
           <form className="form" onSubmit={savePeer}>

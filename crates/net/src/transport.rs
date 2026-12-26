@@ -9,6 +9,7 @@ use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerCo
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -267,6 +268,10 @@ impl QuicServer {
 
         let mut transport = TransportConfig::default();
         transport.datagram_receive_buffer_size(Some(65536));
+        transport.keep_alive_interval(Some(Duration::from_secs(5)));
+        if let Ok(timeout) = Duration::from_secs(20).try_into() {
+            transport.max_idle_timeout(Some(timeout));
+        }
         server_config.transport_config(Arc::new(transport));
 
         let endpoint = Endpoint::server(server_config, addr)?;
@@ -310,6 +315,10 @@ impl QuicClient {
 
         let mut transport = TransportConfig::default();
         transport.datagram_receive_buffer_size(Some(65536));
+        transport.keep_alive_interval(Some(Duration::from_secs(5)));
+        if let Ok(timeout) = Duration::from_secs(20).try_into() {
+            transport.max_idle_timeout(Some(timeout));
+        }
         client_config.transport_config(Arc::new(transport));
 
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);

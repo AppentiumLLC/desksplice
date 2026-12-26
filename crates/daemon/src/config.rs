@@ -9,6 +9,23 @@ pub struct TrustedPeer {
     pub addr: SocketAddr,
     pub fingerprint: String,
     pub edge: ScreenEdge,
+    #[serde(default)]
+    pub auto_connect: bool,
+}
+
+pub fn encode_invite(name: &str, addr: SocketAddr, fingerprint: &str) -> String {
+    format!("onedesktop://{name}@{addr}?fp={fingerprint}")
+}
+
+pub fn decode_invite(uri: &str) -> Option<(String, SocketAddr, String)> {
+    let rest = uri.trim().strip_prefix("onedesktop://")?;
+    let (authority, query) = rest.split_once("?fp=")?;
+    let (name, addr_str) = authority.split_once('@')?;
+    let addr: SocketAddr = addr_str.parse().ok()?;
+    if name.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), addr, query.to_string()))
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,9 +96,18 @@ mod tests {
             addr: "192.168.1.50:41820".parse().unwrap(),
             fingerprint: "AA:BB:CC".into(),
             edge: ScreenEdge::Right,
+            auto_connect: true,
         });
         let raw = toml::to_string_pretty(&cfg).unwrap();
         let parsed: AppConfig = toml::from_str(&raw).unwrap();
         assert_eq!(cfg, parsed);
+    }
+
+    #[test]
+    fn roundtrips_invite_uri() {
+        let addr: SocketAddr = "192.168.1.25:41820".parse().unwrap();
+        let uri = encode_invite("macbook", addr, "AA:BB:CC");
+        let parsed = decode_invite(&uri).unwrap();
+        assert_eq!(parsed, ("macbook".into(), addr, "AA:BB:CC".into()));
     }
 }
