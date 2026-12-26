@@ -6,8 +6,8 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{Fullscreen, Window, WindowId};
 
 const SHADER_WGSL: &str = r#"
 struct VertexOut {
@@ -45,6 +45,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 pub struct ViewerConfig {
     pub title: String,
     pub borderless: bool,
+    pub fullscreen: bool,
     pub initial_size: (u32, u32),
 }
 
@@ -288,6 +289,7 @@ struct ViewerApp {
     input_tx: mpsc::UnboundedSender<InputEvent>,
     gpu: Option<GpuState>,
     remote_size: (u32, u32),
+    modifiers: ModifiersState,
 }
 
 impl ApplicationHandler for ViewerApp {
@@ -295,13 +297,16 @@ impl ApplicationHandler for ViewerApp {
         if self.gpu.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title(&self.config.title)
-            .with_decorations(!self.config.borderless)
+            .with_decorations(!self.config.borderless && !self.config.fullscreen)
             .with_inner_size(LogicalSize::new(
                 self.config.initial_size.0,
                 self.config.initial_size.1,
             ));
+        if self.config.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
         if let Ok(window) = event_loop.create_window(attrs) {
             let window = Arc::new(window);
             if let Ok(gpu) = GpuState::new(window) {
@@ -344,7 +349,20 @@ impl ApplicationHandler for ViewerApp {
                     }
                 }
             }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+            }
             WindowEvent::MouseInput { state, button, .. } => {
+                // Alt/Option + Left-Click drags a borderless remote window natively on the local desktop.
+                if self.config.borderless
+                    && state == ElementState::Pressed
+                    && button == WinitMouseButton::Left
+                    && self.modifiers.alt_key()
+                    && let Some(gpu) = &self.gpu
+                {
+                    let _ = gpu.window.drag_window();
+                    return;
+                }
                 let btn = match button {
                     WinitMouseButton::Left => Some(MouseButton::Left),
                     WinitMouseButton::Right => Some(MouseButton::Right),
@@ -368,6 +386,26 @@ impl ApplicationHandler for ViewerApp {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed {
+                    let is_exit_chord = self.modifiers.alt_key()
+                        && (self.modifiers.control_key() || self.modifiers.super_key())
+                        && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("q"));
+                    if is_exit_chord {
+                        event_loop.exit();
+                        return;
+                    }
+                    if matches!(event.logical_key, Key::Named(NamedKey::F11))
+                        && let Some(gpu) = &self.gpu
+                    {
+                        let next = if gpu.window.fullscreen().is_some() {
+                            None
+                        } else {
+                            Some(Fullscreen::Borderless(None))
+                        };
+                        gpu.window.set_fullscreen(next);
+                        return;
+                    }
+                }
                 if let Some(code) = map_winit_key(&event.logical_key) {
                     let _ = self.input_tx.send(InputEvent::Key {
                         code,
@@ -434,6 +472,7 @@ pub fn run_viewer(
         frames,
         input_tx,
         gpu: None,
+        modifiers: ModifiersState::empty(),
     };
     event_loop
         .run_app(&mut app)

@@ -79,6 +79,8 @@ enum Command {
         quality: u8,
         #[arg(long)]
         borderless: bool,
+        #[arg(long)]
+        fullscreen: bool,
     },
     SendFile {
         addr: SocketAddr,
@@ -143,9 +145,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fps,
             quality,
             borderless,
+            fullscreen,
         } => {
             let fp = fingerprint.or_else(|| AppConfig::load().find_by_addr(addr).map(|p| p.fingerprint.clone()));
-            run_view(&rt, addr, fp, window, fps, quality, borderless)?;
+            run_view(&rt, addr, fp, window, fps, quality, borderless, fullscreen)?;
         }
         Command::SendFile {
             addr,
@@ -272,6 +275,7 @@ async fn run_list_windows(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_view(
     rt: &tokio::runtime::Runtime,
     addr: SocketAddr,
@@ -280,6 +284,7 @@ fn run_view(
     fps: u8,
     quality: u8,
     borderless: bool,
+    fullscreen: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (frame_tx, frame_rx) = watch::channel::<Option<Arc<DecodedFrame>>>(None);
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
@@ -339,6 +344,7 @@ fn run_view(
         ViewerConfig {
             title,
             borderless,
+            fullscreen,
             initial_size: (1280, 720),
         },
         frame_rx,
