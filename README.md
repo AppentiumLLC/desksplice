@@ -35,6 +35,15 @@ npm run tauri dev
 - **macOS (`.app` / `.dmg`):** `./scripts/build-desktop.sh`
 - **Windows (`.msi` / `.exe`):** `.\scripts\build-desktop.ps1`
 
+### Auto-Build via GitHub Actions
+
+- Pushing to `main` builds macOS (`.dmg`) and Windows (`.exe`/`.msi`) installers automatically (with `onedesktopd` bundled inside) and uploads them as downloadable **Actions Artifacts**.
+- Pushing a version tag publishes a **GitHub Release** with the installers attached:
+
+```bash
+git tag v0.1.0 && git push origin main --tags
+```
+
 ### Permissions & Shortcuts
 
 - **macOS:** Enable **Accessibility** and **Screen Recording** (the app shows a one-click banner if either is missing).

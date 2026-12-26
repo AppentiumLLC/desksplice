@@ -13,4 +13,4 @@ cp "${ROOT}/target/release/onedesktopd" "${ROOT}/apps/desktop/src-tauri/binaries
 echo "Building OneDesktop installer..."
 cd "${ROOT}/apps/desktop"
 npm install --no-audit --no-fund
-npm run tauri build
+npm run tauri build -- --config src-tauri/tauri.bundle.conf.json

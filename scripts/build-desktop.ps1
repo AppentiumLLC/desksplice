@@ -13,4 +13,4 @@ Copy-Item (Join-Path $Root "target/release/onedesktopd.exe") (Join-Path $BinDir 
 Write-Host "Building OneDesktop Windows installer..."
 Set-Location (Join-Path $Root "apps/desktop")
 npm install --no-audit --no-fund
-npm run tauri build
+npm run tauri build -- --config src-tauri/tauri.bundle.conf.json
