@@ -128,6 +128,14 @@ pub struct VideoFrameHeader {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub index: u32,
+    pub name: String,
+    pub is_primary: bool,
+    pub rect: DisplayRect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub id: u32,
     pub title: String,
@@ -148,9 +156,11 @@ pub enum ControlMessage {
     LeaveScreen,
     ClipboardText(String),
     ClipboardImage { width: u32, height: u32, png: Vec<u8> },
+    ListMonitors,
+    MonitorList(Vec<MonitorInfo>),
     ListWindows,
     WindowList(Vec<WindowInfo>),
-    RequestScreenStream { fps: u8, quality: u8 },
+    RequestScreenStream { monitor_index: Option<u32>, fps: u8, quality: u8 },
     RequestWindowStream { window_id: u32, fps: u8, quality: u8 },
     StopStream,
     Ping(u64),

@@ -3,7 +3,7 @@ use onedesktop_net::{InputChannel, PeerSession};
 use onedesktop_platform::{
     CaptureEvent, CaptureHandle, SystemClipboard, primary_display, start_input_capture,
 };
-use onedesktop_protocol::{ControlMessage, PeerInfo, ScreenEdge};
+use onedesktop_protocol::{ControlMessage, InputEvent, KeyCode, OsKind, PeerInfo, ScreenEdge};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,6 +14,8 @@ const CLIPBOARD_POLL_MS: u64 = 300;
 
 struct AttachedPeer {
     addr: String,
+    remote_os: Option<OsKind>,
+    swap_cmd_ctrl: bool,
     control_tx: mpsc::UnboundedSender<ControlMessage>,
     input: InputChannel,
     reader_task: tokio::task::JoinHandle<()>,
@@ -24,6 +26,7 @@ enum HubCommand {
         edge: ScreenEdge,
         addr: String,
         session: PeerSession,
+        swap_cmd_ctrl: bool,
     },
     Detach {
         edge: ScreenEdge,
@@ -55,11 +58,18 @@ impl HubController {
         controller
     }
 
-    pub fn attach(&self, edge: ScreenEdge, addr: String, session: PeerSession) {
+    pub fn attach(
+        &self,
+        edge: ScreenEdge,
+        addr: String,
+        session: PeerSession,
+        swap_cmd_ctrl: bool,
+    ) {
         let _ = self.cmd_tx.send(HubCommand::Attach {
             edge,
             addr,
             session,
+            swap_cmd_ctrl,
         });
     }
 
@@ -153,7 +163,13 @@ async fn run_hub_loop(
                         if let Some(edge) = active_edge
                             && let Some(peer) = peers.get(&edge)
                         {
-                            let _ = peer.input.send(&ev);
+                            let mapped = remap_input_event(
+                                ev,
+                                local_info.os,
+                                peer.remote_os,
+                                peer.swap_cmd_ctrl,
+                            );
+                            let _ = peer.input.send(&mapped);
                         }
                     }
                     CaptureEvent::EmergencyRelease => {
@@ -168,7 +184,7 @@ async fn run_hub_loop(
             }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
-                    HubCommand::Attach { edge, addr, session } => {
+                    HubCommand::Attach { edge, addr, session, swap_cmd_ctrl } => {
                         if let Some(old) = peers.remove(&edge) {
                             old.reader_task.abort();
                         }
@@ -200,6 +216,8 @@ async fn run_hub_loop(
 
                         peers.insert(edge, AttachedPeer {
                             addr: addr.clone(),
+                            remote_os: None,
+                            swap_cmd_ctrl,
                             control_tx: peer_tx,
                             input,
                             reader_task,
@@ -220,6 +238,11 @@ async fn run_hub_loop(
                     }
                     HubCommand::PeerControl { edge, msg } => {
                         match msg {
+                            ControlMessage::Hello(info) => {
+                                if let Some(peer) = peers.get_mut(&edge) {
+                                    peer.remote_os = Some(info.os);
+                                }
+                            }
                             ControlMessage::LeaveScreen if active_edge == Some(edge) => {
                                 active_edge = None;
                                 if let Some(handle) = &capture_handle {
@@ -268,9 +291,64 @@ async fn run_hub_loop(
     }
 }
 
+pub fn remap_input_event(
+    ev: InputEvent,
+    local_os: OsKind,
+    remote_os: Option<OsKind>,
+    swap_cmd_ctrl: bool,
+) -> InputEvent {
+    if !swap_cmd_ctrl {
+        return ev;
+    }
+    let Some(remote_os) = remote_os else {
+        return ev;
+    };
+    if (local_os == OsKind::MacOs) == (remote_os == OsKind::MacOs) {
+        return ev;
+    }
+    match ev {
+        InputEvent::Key {
+            code: KeyCode::Meta,
+            pressed,
+        } => InputEvent::Key {
+            code: KeyCode::Control,
+            pressed,
+        },
+        InputEvent::Key {
+            code: KeyCode::Control,
+            pressed,
+        } => InputEvent::Key {
+            code: KeyCode::Meta,
+            pressed,
+        },
+        other => other,
+    }
+}
+
 fn hash_bytes(bytes: &[u8]) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swaps_cmd_and_ctrl_between_macos_and_windows_only() {
+        let meta = InputEvent::Key { code: KeyCode::Meta, pressed: true };
+        let ctrl = InputEvent::Key { code: KeyCode::Control, pressed: false };
+        let char_c = InputEvent::Key { code: KeyCode::Char('c'), pressed: true };
+
+        assert_eq!(remap_input_event(meta.clone(), OsKind::MacOs, Some(OsKind::Windows), true), InputEvent::Key { code: KeyCode::Control, pressed: true });
+        assert_eq!(remap_input_event(ctrl.clone(), OsKind::Windows, Some(OsKind::MacOs), true), InputEvent::Key { code: KeyCode::Meta, pressed: false });
+        assert_eq!(remap_input_event(meta.clone(), OsKind::MacOs, Some(OsKind::Linux), true), InputEvent::Key { code: KeyCode::Control, pressed: true });
+        assert_eq!(remap_input_event(meta.clone(), OsKind::MacOs, Some(OsKind::MacOs), true), meta);
+        assert_eq!(remap_input_event(ctrl.clone(), OsKind::Windows, Some(OsKind::Linux), true), ctrl);
+        assert_eq!(remap_input_event(meta.clone(), OsKind::MacOs, Some(OsKind::Windows), false), meta);
+        assert_eq!(remap_input_event(meta.clone(), OsKind::MacOs, None, true), meta);
+        assert_eq!(remap_input_event(char_c.clone(), OsKind::MacOs, Some(OsKind::Windows), true), char_c);
+    }
 }

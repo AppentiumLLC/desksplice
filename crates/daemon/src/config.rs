@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrustedPeer {
     pub name: String,
@@ -11,6 +15,8 @@ pub struct TrustedPeer {
     pub edge: ScreenEdge,
     #[serde(default)]
     pub auto_connect: bool,
+    #[serde(default = "default_true")]
+    pub swap_cmd_ctrl: bool,
 }
 
 pub fn encode_invite(name: &str, addr: SocketAddr, fingerprint: &str) -> String {
@@ -97,6 +103,7 @@ mod tests {
             fingerprint: "AA:BB:CC".into(),
             edge: ScreenEdge::Right,
             auto_connect: true,
+            swap_cmd_ctrl: true,
         });
         let raw = toml::to_string_pretty(&cfg).unwrap();
         let parsed: AppConfig = toml::from_str(&raw).unwrap();

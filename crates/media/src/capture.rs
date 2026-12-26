@@ -1,6 +1,6 @@
 use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, DynamicImage};
-use onedesktop_protocol::{DisplayRect, VideoCodec, VideoFrameHeader, WindowInfo};
+use onedesktop_protocol::{DisplayRect, MonitorInfo, VideoCodec, VideoFrameHeader, WindowInfo};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use xcap::{Monitor, Window};
@@ -38,6 +38,24 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+pub fn list_monitors() -> Result<Vec<MonitorInfo>, MediaError> {
+    let mut out = Vec::new();
+    for (idx, m) in Monitor::all()?.into_iter().enumerate() {
+        out.push(MonitorInfo {
+            index: idx as u32,
+            name: m.name().unwrap_or_else(|_| format!("Monitor {}", idx + 1)),
+            is_primary: m.is_primary().unwrap_or(false),
+            rect: DisplayRect {
+                x: m.x().unwrap_or(0),
+                y: m.y().unwrap_or(0),
+                width: m.width().unwrap_or(0),
+                height: m.height().unwrap_or(0),
+            },
+        });
+    }
+    Ok(out)
 }
 
 pub fn list_windows() -> Result<Vec<WindowInfo>, MediaError> {
@@ -116,11 +134,11 @@ pub fn encode_rgba_jpeg(
     Ok(EncodedFrame { header, payload })
 }
 
-pub fn capture_primary_screen_rgba() -> Result<DecodedFrame, MediaError> {
+pub fn capture_monitor_rgba(monitor_index: Option<u32>) -> Result<DecodedFrame, MediaError> {
     let monitors = Monitor::all()?;
-    let monitor = monitors
-        .iter()
-        .find(|m| m.is_primary().unwrap_or(false))
+    let monitor = monitor_index
+        .and_then(|idx| monitors.get(idx as usize))
+        .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
         .or_else(|| monitors.first())
         .ok_or(MediaError::NoMonitor)?;
     let rgba = monitor.capture_image()?;
@@ -129,6 +147,10 @@ pub fn capture_primary_screen_rgba() -> Result<DecodedFrame, MediaError> {
         height: rgba.height(),
         rgba: rgba.into_raw(),
     })
+}
+
+pub fn capture_primary_screen_rgba() -> Result<DecodedFrame, MediaError> {
+    capture_monitor_rgba(None)
 }
 
 pub fn capture_window_rgba(window_id: u32) -> Result<DecodedFrame, MediaError> {

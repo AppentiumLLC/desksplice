@@ -1,6 +1,6 @@
 use crate::config::AppConfig;
 use onedesktop_media::{
-    H264StreamEncoder, capture_primary_screen_rgba, capture_window_rgba, list_windows,
+    H264StreamEncoder, capture_monitor_rgba, capture_window_rgba, list_monitors, list_windows,
 };
 use onedesktop_net::{IncomingStream, InputChannel, PeerSession};
 use onedesktop_platform::{
@@ -204,6 +204,14 @@ pub async fn run_peer_session(
                             warn!("clipboard image write failed: {err}");
                         }
                     }
+                    ControlMessage::ListMonitors => {
+                        let monitors = tokio::task::spawn_blocking(list_monitors)
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or_default();
+                        control.send(&ControlMessage::MonitorList(monitors)).await?;
+                    }
                     ControlMessage::ListWindows => {
                         let windows = tokio::task::spawn_blocking(list_windows)
                             .await
@@ -212,24 +220,34 @@ pub async fn run_peer_session(
                             .unwrap_or_default();
                         control.send(&ControlMessage::WindowList(windows)).await?;
                     }
-                    ControlMessage::RequestScreenStream { fps, quality } => {
+                    ControlMessage::RequestScreenStream { monitor_index, fps, quality } => {
                         if let Some(prev) = stream_task.take() {
                             prev.abort();
                         }
-                        stream_task = Some(spawn_video_stream(input.clone(), None, fps, quality));
+                        stream_task = Some(spawn_video_stream(
+                            input.clone(),
+                            StreamTarget::Monitor(monitor_index),
+                            fps,
+                            quality,
+                        ));
                     }
                     ControlMessage::RequestWindowStream { window_id, fps, quality } => {
                         if let Some(prev) = stream_task.take() {
                             prev.abort();
                         }
-                        stream_task = Some(spawn_video_stream(input.clone(), Some(window_id), fps, quality));
+                        stream_task = Some(spawn_video_stream(
+                            input.clone(),
+                            StreamTarget::Window(window_id),
+                            fps,
+                            quality,
+                        ));
                     }
                     ControlMessage::StopStream => {
                         if let Some(prev) = stream_task.take() {
                             prev.abort();
                         }
                     }
-                    ControlMessage::WindowList(_) => {}
+                    ControlMessage::MonitorList(_) | ControlMessage::WindowList(_) => {}
                     ControlMessage::Ping(seq) => {
                         control.send(&ControlMessage::Pong(seq)).await?;
                     }
@@ -270,9 +288,15 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
+#[derive(Debug, Clone, Copy)]
+enum StreamTarget {
+    Monitor(Option<u32>),
+    Window(u32),
+}
+
 fn spawn_video_stream(
     input: InputChannel,
-    window_id: Option<u32>,
+    target: StreamTarget,
     fps: u8,
     quality: u8,
 ) -> tokio::task::JoinHandle<()> {
@@ -290,13 +314,13 @@ fn spawn_video_stream(
         let mut tick = tokio::time::interval(period);
         let mut encoder: Option<H264StreamEncoder> = None;
         let mut last_hash: Option<u64> = None;
-        info!("started H.264 video stream (window={window_id:?}, fps={fps}, quality={quality})");
+        info!("started H.264 video stream (target={target:?}, fps={fps}, quality={quality})");
 
         loop {
             tick.tick().await;
-            let raw = tokio::task::spawn_blocking(move || match window_id {
-                Some(id) => capture_window_rgba(id),
-                None => capture_primary_screen_rgba(),
+            let raw = tokio::task::spawn_blocking(move || match target {
+                StreamTarget::Window(id) => capture_window_rgba(id),
+                StreamTarget::Monitor(idx) => capture_monitor_rgba(idx),
             })
             .await;
 

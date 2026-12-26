@@ -5,7 +5,9 @@ use onedesktop_daemon::hub::HubController;
 use onedesktop_daemon::session::run_peer_session;
 use onedesktop_net::{DeviceIdentity, LanDiscovery, QuicClient, QuicServer, local_lan_ip};
 use onedesktop_platform::{PermissionStatus, check_permissions, primary_display};
-use onedesktop_protocol::{ControlMessage, DeviceId, OsKind, PeerInfo, ScreenEdge, WindowInfo};
+use onedesktop_protocol::{
+    ControlMessage, DeviceId, MonitorInfo, OsKind, PeerInfo, ScreenEdge, WindowInfo,
+};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -163,6 +165,7 @@ fn add_from_invite(uri: String, edge: ScreenEdge) -> Result<TrustedPeer, String>
         fingerprint,
         edge,
         auto_connect: true,
+        swap_cmd_ctrl: true,
     };
     let mut cfg = AppConfig::load();
     cfg.upsert_peer(peer.clone());
@@ -226,20 +229,56 @@ async fn connect_peer(
     addr: String,
     edge: ScreenEdge,
     fingerprint: Option<String>,
+    swap_cmd_ctrl: Option<bool>,
 ) -> Result<(), String> {
     let socket: SocketAddr = addr.parse().map_err(|e| format!("invalid address: {e}"))?;
     let fp = resolve_fingerprint(socket, fingerprint);
+    let swap = swap_cmd_ctrl.unwrap_or_else(|| {
+        AppConfig::load()
+            .find_by_addr(socket)
+            .map(|p| p.swap_cmd_ctrl)
+            .unwrap_or(true)
+    });
     let session = QuicClient::connect(socket, fp)
         .await
         .map_err(|e| format!("connection failed: {e}"))?;
 
-    state.hub.attach(edge, addr, session);
+    state.hub.attach(edge, addr, session, swap);
     Ok(())
 }
 
 #[tauri::command]
 fn disconnect_edge(state: State<'_, AppState>, edge: ScreenEdge) {
     state.hub.detach(edge);
+}
+
+#[tauri::command]
+async fn list_remote_monitors(
+    state: State<'_, AppState>,
+    addr: String,
+    fingerprint: Option<String>,
+) -> Result<Vec<MonitorInfo>, String> {
+    let socket: SocketAddr = addr.parse().map_err(|e| format!("invalid address: {e}"))?;
+    let fp = resolve_fingerprint(socket, fingerprint);
+    let mut session = QuicClient::connect(socket, fp)
+        .await
+        .map_err(|e| format!("connection failed: {e}"))?;
+
+    session
+        .send_control(&ControlMessage::Hello(local_peer_info(&state)))
+        .await
+        .map_err(|e| e.to_string())?;
+    session
+        .send_control(&ControlMessage::ListMonitors)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    loop {
+        match session.recv_control().await.map_err(|e| e.to_string())? {
+            ControlMessage::MonitorList(monitors) => return Ok(monitors),
+            _ => continue,
+        }
+    }
 }
 
 #[tauri::command]
@@ -344,9 +383,11 @@ fn open_downloads_folder() -> Result<(), String> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn open_remote_viewer(
     addr: String,
     window_id: Option<u32>,
+    monitor_index: Option<u32>,
     borderless: bool,
     fullscreen: bool,
     fps: u8,
@@ -363,6 +404,8 @@ fn open_remote_viewer(
         .arg(quality.clamp(30, 95).to_string());
     if let Some(id) = window_id {
         cmd.arg("--window").arg(id.to_string());
+    } else if let Some(idx) = monitor_index {
+        cmd.arg("--monitor").arg(idx.to_string());
     }
     if borderless {
         cmd.arg("--borderless");
@@ -474,7 +517,7 @@ fn main() {
                     Some(peer.fingerprint.clone())
                 };
                 if let Ok(session) = QuicClient::connect(peer.addr, fp).await {
-                    auto_hub.attach(peer.edge, peer.addr.to_string(), session);
+                    auto_hub.attach(peer.edge, peer.addr.to_string(), session, peer.swap_cmd_ctrl);
                 }
             }
         }
@@ -531,6 +574,7 @@ fn main() {
             remove_trusted_peer,
             connect_peer,
             disconnect_edge,
+            list_remote_monitors,
             list_remote_windows,
             send_file_to_peer,
             pick_and_send_file,

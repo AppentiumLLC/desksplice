@@ -73,6 +73,8 @@ enum Command {
         fingerprint: Option<String>,
         #[arg(long)]
         window: Option<u32>,
+        #[arg(long)]
+        monitor: Option<u32>,
         #[arg(long, default_value_t = 30)]
         fps: u8,
         #[arg(long, default_value_t = 70)]
@@ -142,13 +144,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             addr,
             fingerprint,
             window,
+            monitor,
             fps,
             quality,
             borderless,
             fullscreen,
         } => {
             let fp = fingerprint.or_else(|| AppConfig::load().find_by_addr(addr).map(|p| p.fingerprint.clone()));
-            run_view(&rt, addr, fp, window, fps, quality, borderless, fullscreen)?;
+            run_view(&rt, addr, fp, window, monitor, fps, quality, borderless, fullscreen)?;
         }
         Command::SendFile {
             addr,
@@ -171,6 +174,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 fingerprint,
                 edge: peer_edge.into(),
                 auto_connect: false,
+                swap_cmd_ctrl: true,
             });
             cfg.save()?;
             info!("saved trusted peer '{name}' ({addr}) to {}", AppConfig::path().display());
@@ -281,6 +285,7 @@ fn run_view(
     addr: SocketAddr,
     fingerprint: Option<String>,
     window_id: Option<u32>,
+    monitor_index: Option<u32>,
     fps: u8,
     quality: u8,
     borderless: bool,
@@ -308,7 +313,11 @@ fn run_view(
                 fps,
                 quality,
             },
-            None => ControlMessage::RequestScreenStream { fps, quality },
+            None => ControlMessage::RequestScreenStream {
+                monitor_index,
+                fps,
+                quality,
+            },
         };
         if control.send(&req).await.is_err() {
             return;
@@ -336,9 +345,10 @@ fn run_view(
         }
     });
 
-    let title = match window_id {
-        Some(id) => format!("OneDesktop — {addr} (window {id})"),
-        None => format!("OneDesktop — {addr}"),
+    let title = match (window_id, monitor_index) {
+        (Some(id), _) => format!("OneDesktop — {addr} (window {id})"),
+        (None, Some(idx)) => format!("OneDesktop — {addr} (monitor {idx})"),
+        (None, None) => format!("OneDesktop — {addr}"),
     };
     run_viewer(
         ViewerConfig {

@@ -35,6 +35,14 @@ interface TrustedPeer {
   fingerprint: string;
   edge: Edge;
   auto_connect: boolean;
+  swap_cmd_ctrl: boolean;
+}
+
+interface RemoteMonitor {
+  index: number;
+  name: string;
+  is_primary: boolean;
+  rect: { x: number; y: number; width: number; height: number };
 }
 
 interface RemoteWindow {
@@ -67,6 +75,7 @@ export default function App() {
   const [activity, setActivity] = useState<string[]>([]);
   const [windowPicker, setWindowPicker] = useState<{
     peer: TrustedPeer;
+    monitors: RemoteMonitor[];
     windows: RemoteWindow[];
   } | null>(null);
 
@@ -144,6 +153,7 @@ export default function App() {
           fingerprint: fingerprint.trim(),
           edge,
           auto_connect: false,
+          swap_cmd_ctrl: true,
         },
       });
       setName("");
@@ -159,7 +169,14 @@ export default function App() {
   async function addFromLan(lan: LanPeer) {
     try {
       await invoke("save_trusted_peer", {
-        peer: { name: lan.name, addr: lan.addr, fingerprint: "", edge, auto_connect: false },
+        peer: {
+          name: lan.name,
+          addr: lan.addr,
+          fingerprint: "",
+          edge,
+          auto_connect: false,
+          swap_cmd_ctrl: true,
+        },
       });
       setSelectedPeer(lan.name);
       logEvent(`Added ${lan.name} (${lan.addr}) on ${edge} edge`);
@@ -192,6 +209,7 @@ export default function App() {
         addr: peer.addr,
         edge: peer.edge,
         fingerprint: peer.fingerprint || null,
+        swapCmdCtrl: peer.swap_cmd_ctrl,
       });
       logEvent(`Connected to ${peer.name} — move cursor past ${peer.edge} edge`);
       await refresh();
@@ -211,11 +229,13 @@ export default function App() {
     windowId?: number,
     borderless = false,
     fullscreen = false,
+    monitorIndex?: number,
   ) {
     try {
       await invoke("open_remote_viewer", {
         addr: peer.addr,
         windowId: windowId ?? null,
+        monitorIndex: monitorIndex ?? null,
         borderless,
         fullscreen,
         fps,
@@ -224,10 +244,10 @@ export default function App() {
       });
       logEvent(
         fullscreen
-          ? `Opened ${peer.name} in 2nd Monitor fullscreen mode (F11 / Ctrl+Alt+Q to exit)`
+          ? `Opened ${peer.name}${monitorIndex !== undefined ? ` monitor #${monitorIndex + 1}` : ""} in 2nd Monitor fullscreen mode (F11 / Ctrl+Alt+Q to exit)`
           : windowId
             ? `Pulled window #${windowId} from ${peer.name} (Alt+Drag to move)`
-            : `Opened screen viewer for ${peer.name} (${fps} fps)`,
+            : `Opened screen viewer for ${peer.name}${monitorIndex !== undefined ? ` monitor #${monitorIndex + 1}` : ""} (${fps} fps)`,
       );
     } catch (err) {
       logEvent(`Viewer failed: ${err}`);
@@ -247,14 +267,20 @@ export default function App() {
   }
 
   async function browseWindows(peer: TrustedPeer) {
-    logEvent(`Fetching open windows from ${peer.name}...`);
+    logEvent(`Fetching monitors & open windows from ${peer.name}...`);
     try {
-      const windows = await invoke<RemoteWindow[]>("list_remote_windows", {
-        addr: peer.addr,
-        fingerprint: peer.fingerprint || null,
-      });
-      setWindowPicker({ peer, windows });
-      logEvent(`Loaded ${windows.length} windows from ${peer.name}`);
+      const [windows, monitors] = await Promise.all([
+        invoke<RemoteWindow[]>("list_remote_windows", {
+          addr: peer.addr,
+          fingerprint: peer.fingerprint || null,
+        }),
+        invoke<RemoteMonitor[]>("list_remote_monitors", {
+          addr: peer.addr,
+          fingerprint: peer.fingerprint || null,
+        }).catch(() => [] as RemoteMonitor[]),
+      ]);
+      setWindowPicker({ peer, monitors, windows });
+      logEvent(`Loaded ${monitors.length} monitors & ${windows.length} windows from ${peer.name}`);
     } catch (err) {
       logEvent(`Could not list windows: ${err}`);
     }
@@ -286,6 +312,14 @@ export default function App() {
     await invoke("save_trusted_peer", {
       peer: { ...peer, auto_connect: !peer.auto_connect },
     });
+    await refresh();
+  }
+
+  async function toggleSwapCmdCtrl(peer: TrustedPeer) {
+    await invoke("save_trusted_peer", {
+      peer: { ...peer, swap_cmd_ctrl: !peer.swap_cmd_ctrl },
+    });
+    logEvent(`${!peer.swap_cmd_ctrl ? "Enabled" : "Disabled"} Cmd↔Ctrl swap for ${peer.name}`);
     await refresh();
   }
 
@@ -473,6 +507,14 @@ export default function App() {
                       />
                       Auto
                     </label>
+                    <label className="auto-toggle" onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        checked={peer.swap_cmd_ctrl ?? true}
+                        onChange={() => toggleSwapCmdCtrl(peer)}
+                      />
+                      Cmd↔Ctrl
+                    </label>
                     <button className="secondary" onClick={() => removePeer(peer.name)}>
                       ×
                     </button>
@@ -528,11 +570,45 @@ export default function App() {
       {windowPicker && (
         <section className="card">
           <div className="title-row" style={{ justifyContent: "space-between" }}>
-            <h2>Open Windows on {windowPicker.peer.name}</h2>
+            <h2>Remote Displays &amp; Windows on {windowPicker.peer.name}</h2>
             <button className="secondary" onClick={() => setWindowPicker(null)}>
               Close
             </button>
           </div>
+          {windowPicker.monitors.length > 1 && (
+            <>
+              <h2>Monitors</h2>
+              <div className="window-list">
+                {windowPicker.monitors.map((m) => (
+                  <div key={m.index} className="peer-row">
+                    <div>
+                      <strong>
+                        Monitor {m.index + 1} · {m.name}
+                      </strong>
+                      <div className="meta">
+                        {m.rect.width}×{m.rect.height}
+                        {m.is_primary ? " · Primary" : ""}
+                      </div>
+                    </div>
+                    <div className="peer-actions">
+                      <button
+                        onClick={() => openScreen(windowPicker.peer, undefined, false, false, m.index)}
+                      >
+                        View
+                      </button>
+                      <button
+                        className="secondary"
+                        onClick={() => openScreen(windowPicker.peer, undefined, false, true, m.index)}
+                      >
+                        2nd Monitor
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <h2>Open Windows</h2>
+            </>
+          )}
           {windowPicker.windows.length === 0 ? (
             <div className="meta">No visible windows reported.</div>
           ) : (
