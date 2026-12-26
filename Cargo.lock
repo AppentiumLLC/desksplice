@@ -2087,6 +2087,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "enigo",
+ "image 0.25.10",
  "onedesktop-protocol",
  "serde",
  "thiserror 2.0.24",

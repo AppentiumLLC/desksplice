@@ -80,6 +80,7 @@ pub async fn run_peer_session(
         .as_mut()
         .and_then(|cb| cb.get_text().ok())
         .unwrap_or_default();
+    let mut last_image_hash: Option<u64> = None;
     let mut injector = SystemInputInjector::new().ok();
 
     let (capture_handle, mut capture_rx): (Option<CaptureHandle>, mpsc::UnboundedReceiver<CaptureEvent>) =
@@ -115,12 +116,23 @@ pub async fn run_peer_session(
     loop {
         tokio::select! {
             _ = clip_tick.tick() => {
-                if let Some(cb) = clipboard.as_mut()
-                    && let Ok(text) = cb.get_text()
-                    && text != last_clipboard
-                {
-                    last_clipboard = text.clone();
-                    control.send(&ControlMessage::ClipboardText(text)).await?;
+                if let Some(cb) = clipboard.as_mut() {
+                    if let Ok(text) = cb.get_text()
+                        && text != last_clipboard
+                    {
+                        last_clipboard = text.clone();
+                        control.send(&ControlMessage::ClipboardText(text)).await?;
+                    } else if let Ok((width, height, png)) = cb.get_image_png()
+                        && png.len() < 3_500_000
+                    {
+                        let hash = hash_bytes(&png);
+                        if last_image_hash != Some(hash) {
+                            last_image_hash = Some(hash);
+                            control
+                                .send(&ControlMessage::ClipboardImage { width, height, png })
+                                .await?;
+                        }
+                    }
                 }
             }
             Some(cap) = capture_rx.recv() => {
@@ -184,6 +196,14 @@ pub async fn run_peer_session(
                             warn!("clipboard write failed: {err}");
                         }
                     }
+                    ControlMessage::ClipboardImage { png, .. } => {
+                        last_image_hash = Some(hash_bytes(&png));
+                        if let Some(cb) = clipboard.as_mut()
+                            && let Err(err) = cb.set_image_png(&png)
+                        {
+                            warn!("clipboard image write failed: {err}");
+                        }
+                    }
                     ControlMessage::ListWindows => {
                         let windows = tokio::task::spawn_blocking(list_windows)
                             .await
@@ -241,6 +261,13 @@ pub async fn run_peer_session(
             }
         }
     }
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn spawn_video_stream(

@@ -84,6 +84,7 @@ async fn run_hub_loop(
         .as_mut()
         .and_then(|cb| cb.get_text().ok())
         .unwrap_or_default();
+    let mut last_image_hash: Option<u64> = None;
 
     let (capture_handle, mut capture_rx): (Option<CaptureHandle>, mpsc::UnboundedReceiver<CaptureEvent>) =
         match start_input_capture() {
@@ -105,13 +106,28 @@ async fn run_hub_loop(
                 if peers.is_empty() {
                     continue;
                 }
-                if let Some(cb) = clipboard.as_mut()
-                    && let Ok(text) = cb.get_text()
-                    && text != last_clipboard
-                {
-                    last_clipboard = text.clone();
-                    for peer in peers.values() {
-                        let _ = peer.control_tx.send(ControlMessage::ClipboardText(text.clone()));
+                if let Some(cb) = clipboard.as_mut() {
+                    if let Ok(text) = cb.get_text()
+                        && text != last_clipboard
+                    {
+                        last_clipboard = text.clone();
+                        for peer in peers.values() {
+                            let _ = peer.control_tx.send(ControlMessage::ClipboardText(text.clone()));
+                        }
+                    } else if let Ok((width, height, png)) = cb.get_image_png()
+                        && png.len() < 3_500_000
+                    {
+                        let hash = hash_bytes(&png);
+                        if last_image_hash != Some(hash) {
+                            last_image_hash = Some(hash);
+                            for peer in peers.values() {
+                                let _ = peer.control_tx.send(ControlMessage::ClipboardImage {
+                                    width,
+                                    height,
+                                    png: png.clone(),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -223,6 +239,21 @@ async fn run_hub_loop(
                                     }
                                 }
                             }
+                            ControlMessage::ClipboardImage { width, height, png } => {
+                                last_image_hash = Some(hash_bytes(&png));
+                                if let Some(cb) = clipboard.as_mut() {
+                                    let _ = cb.set_image_png(&png);
+                                }
+                                for (&other_edge, peer) in &peers {
+                                    if other_edge != edge {
+                                        let _ = peer.control_tx.send(ControlMessage::ClipboardImage {
+                                            width,
+                                            height,
+                                            png: png.clone(),
+                                        });
+                                    }
+                                }
+                            }
                             ControlMessage::Ping(seq) => {
                                 if let Some(peer) = peers.get(&edge) {
                                     let _ = peer.control_tx.send(ControlMessage::Pong(seq));
@@ -235,4 +266,11 @@ async fn run_hub_loop(
             }
         }
     }
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }

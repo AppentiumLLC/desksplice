@@ -147,6 +147,7 @@ pub enum ControlMessage {
     EnterScreen { edge: ScreenEdge, normalized_pos: f32 },
     LeaveScreen,
     ClipboardText(String),
+    ClipboardImage { width: u32, height: u32, png: Vec<u8> },
     ListWindows,
     WindowList(Vec<WindowInfo>),
     RequestScreenStream { fps: u8, quality: u8 },

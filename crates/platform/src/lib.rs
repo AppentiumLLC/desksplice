@@ -5,8 +5,12 @@ mod windows;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod fallback;
 
+use arboard::ImageData;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use image::codecs::png::PngEncoder;
+use image::{ColorType, ImageEncoder};
 use onedesktop_protocol::{DisplayRect, InputEvent, KeyCode, MouseButton};
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
@@ -142,6 +146,29 @@ impl SystemClipboard {
 
     pub fn set_text(&mut self, text: &str) -> Result<(), PlatformError> {
         Ok(self.inner.set_text(text.to_string())?)
+    }
+
+    pub fn get_image_png(&mut self) -> Result<(u32, u32, Vec<u8>), PlatformError> {
+        let img = self.inner.get_image()?;
+        let width = img.width as u32;
+        let height = img.height as u32;
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&img.bytes, width, height, ColorType::Rgba8.into())
+            .map_err(|e| PlatformError::Capture(e.to_string()))?;
+        Ok((width, height, png))
+    }
+
+    pub fn set_image_png(&mut self, png: &[u8]) -> Result<(), PlatformError> {
+        let decoded = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+            .map_err(|e| PlatformError::Capture(e.to_string()))?
+            .to_rgba8();
+        let data = ImageData {
+            width: decoded.width() as usize,
+            height: decoded.height() as usize,
+            bytes: Cow::Owned(decoded.into_raw()),
+        };
+        Ok(self.inner.set_image(data)?)
     }
 }
 
