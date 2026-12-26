@@ -188,6 +188,20 @@ body {
   cursor: pointer;
 }
 
+.activity {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  background: #090c10;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  max-height: 110px;
+  overflow-y: auto;
+  display: grid;
+  gap: 3px;
+}
+
 .peer-row {
   display: flex;
   justify-content: space-between;

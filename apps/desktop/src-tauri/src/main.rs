@@ -273,10 +273,52 @@ async fn send_file_to_peer(
 }
 
 #[tauri::command]
+async fn pick_and_send_file(
+    state: State<'_, AppState>,
+    addr: String,
+    fingerprint: Option<String>,
+) -> Result<Option<String>, String> {
+    let picked = tauri::async_runtime::spawn_blocking(|| rfd::FileDialog::new().pick_file())
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+    let msg = send_file_to_peer(state, addr, path.to_string_lossy().to_string(), fingerprint).await?;
+    Ok(Some(msg))
+}
+
+#[tauri::command]
+fn open_downloads_folder() -> Result<(), String> {
+    let dir = AppConfig::downloads_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(&dir);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("explorer");
+        c.arg(&dir);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(&dir);
+        c
+    };
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn open_remote_viewer(
     addr: String,
     window_id: Option<u32>,
     borderless: bool,
+    fullscreen: bool,
     fps: u8,
     quality: u8,
     fingerprint: Option<String>,
@@ -294,6 +336,9 @@ fn open_remote_viewer(
     }
     if borderless {
         cmd.arg("--borderless");
+    }
+    if fullscreen {
+        cmd.arg("--fullscreen");
     }
     if let Some(fp) = fingerprint.filter(|s| !s.trim().is_empty()) {
         cmd.arg("--fingerprint").arg(fp);
@@ -443,6 +488,8 @@ fn main() {
             disconnect_edge,
             list_remote_windows,
             send_file_to_peer,
+            pick_and_send_file,
+            open_downloads_folder,
             open_remote_viewer
         ])
         .run(tauri::generate_context!())

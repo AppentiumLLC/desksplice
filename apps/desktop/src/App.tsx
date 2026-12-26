@@ -64,10 +64,17 @@ export default function App() {
   const [fps, setFps] = useState(30);
   const [quality, setQuality] = useState(70);
   const [statusMsg, setStatusMsg] = useState("");
+  const [activity, setActivity] = useState<string[]>([]);
   const [windowPicker, setWindowPicker] = useState<{
     peer: TrustedPeer;
     windows: RemoteWindow[];
   } | null>(null);
+
+  function logEvent(message: string) {
+    const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    setStatusMsg(message);
+    setActivity((prev) => [`[${time}] ${message}`, ...prev].slice(0, 8));
+  }
 
   async function refresh() {
     try {
@@ -199,23 +206,43 @@ export default function App() {
     await refresh();
   }
 
-  async function openScreen(peer: TrustedPeer, windowId?: number, borderless = false) {
+  async function openScreen(
+    peer: TrustedPeer,
+    windowId?: number,
+    borderless = false,
+    fullscreen = false,
+  ) {
     try {
       await invoke("open_remote_viewer", {
         addr: peer.addr,
         windowId: windowId ?? null,
         borderless,
+        fullscreen,
         fps,
         quality,
         fingerprint: peer.fingerprint || null,
       });
-      setStatusMsg(
-        windowId
-          ? `Opened remote window #${windowId} from ${peer.name}`
-          : `Opened live screen viewer for ${peer.name} (${fps} fps)`,
+      logEvent(
+        fullscreen
+          ? `Opened ${peer.name} in 2nd Monitor fullscreen mode (F11 / Ctrl+Alt+Q to exit)`
+          : windowId
+            ? `Pulled window #${windowId} from ${peer.name} (Alt+Drag to move)`
+            : `Opened screen viewer for ${peer.name} (${fps} fps)`,
       );
     } catch (err) {
-      setStatusMsg(`Viewer failed: ${err}`);
+      logEvent(`Viewer failed: ${err}`);
+    }
+  }
+
+  async function pickAndSendFile(peer: TrustedPeer) {
+    try {
+      const res = await invoke<string | null>("pick_and_send_file", {
+        addr: peer.addr,
+        fingerprint: peer.fingerprint || null,
+      });
+      if (res) logEvent(`${res} → ${peer.name}`);
+    } catch (err) {
+      logEvent(`File send failed: ${err}`);
     }
   }
 
@@ -296,6 +323,9 @@ export default function App() {
             <option value={70}>Balanced</option>
             <option value={88}>Sharp</option>
           </select>
+          <button className="secondary" onClick={() => invoke("open_downloads_folder")}>
+            Downloads
+          </button>
           <button className="secondary" onClick={copyInvite}>
             Copy Invite Link
           </button>
@@ -380,6 +410,13 @@ export default function App() {
             <strong>{selectedPeer ?? "your selected computer"}</strong> (saved to Downloads/OneDesktop).
           </div>
           <div className="status">{statusMsg}</div>
+          {activity.length > 0 && (
+            <div className="activity">
+              {activity.map((line, i) => (
+                <div key={i}>{line}</div>
+              ))}
+            </div>
+          )}
         </section>
 
         <section className="card">
@@ -416,8 +453,17 @@ export default function App() {
                     <button className="secondary" onClick={() => openScreen(peer)}>
                       Screen
                     </button>
+                    <button
+                      className="secondary"
+                      onClick={() => openScreen(peer, undefined, false, true)}
+                    >
+                      2nd Monitor
+                    </button>
                     <button className="secondary" onClick={() => browseWindows(peer)}>
                       Windows
+                    </button>
+                    <button className="secondary" onClick={() => pickAndSendFile(peer)}>
+                      File
                     </button>
                     <label className="auto-toggle" onClick={(e) => e.stopPropagation()}>
                       <input
