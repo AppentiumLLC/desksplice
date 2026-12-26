@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use onedesktop_media::{
-    H264StreamEncoder, capture_monitor_rgba, capture_window_rgba, list_monitors, list_windows,
+    H264StreamEncoder, capture_monitor_rgba, capture_thumbnail_jpeg, capture_window_rgba,
+    list_monitors, list_windows,
 };
 use onedesktop_net::{IncomingStream, InputChannel, PeerSession};
 use onedesktop_platform::{
@@ -242,6 +243,19 @@ pub async fn run_peer_session(
                             quality,
                         ));
                     }
+                    ControlMessage::RequestThumbnail { max_width } => {
+                        let width_cap = max_width.clamp(120, 640);
+                        if let Ok(Ok((width, height, jpeg))) = tokio::task::spawn_blocking(move || {
+                            capture_thumbnail_jpeg(width_cap, 55)
+                        })
+                        .await
+                        {
+                            control
+                                .send(&ControlMessage::Thumbnail { width, height, jpeg })
+                                .await?;
+                        }
+                    }
+                    ControlMessage::Thumbnail { .. } => {}
                     ControlMessage::StopStream => {
                         if let Some(prev) = stream_task.take() {
                             prev.abort();

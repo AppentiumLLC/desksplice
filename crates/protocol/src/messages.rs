@@ -162,6 +162,8 @@ pub enum ControlMessage {
     WindowList(Vec<WindowInfo>),
     RequestScreenStream { monitor_index: Option<u32>, fps: u8, quality: u8 },
     RequestWindowStream { window_id: u32, fps: u8, quality: u8 },
+    RequestThumbnail { max_width: u32 },
+    Thumbnail { width: u32, height: u32, jpeg: Vec<u8> },
     StopStream,
     Ping(u64),
     Pong(u64),

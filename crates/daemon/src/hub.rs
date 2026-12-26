@@ -6,11 +6,14 @@ use onedesktop_platform::{
 use onedesktop_protocol::{ControlMessage, InputEvent, KeyCode, OsKind, PeerInfo, ScreenEdge};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 const CLIPBOARD_POLL_MS: u64 = 300;
+const PING_INTERVAL_SECS: u64 = 3;
+const THUMBNAIL_INTERVAL_SECS: u64 = 5;
+const THUMBNAIL_MAX_WIDTH: u32 = 320;
 
 struct AttachedPeer {
     addr: String,
@@ -44,17 +47,30 @@ enum HubCommand {
 pub struct HubController {
     cmd_tx: mpsc::UnboundedSender<HubCommand>,
     connected: Arc<Mutex<HashMap<ScreenEdge, String>>>,
+    latencies: Arc<Mutex<HashMap<ScreenEdge, u64>>>,
+    thumbnails: Arc<Mutex<HashMap<ScreenEdge, Vec<u8>>>>,
 }
 
 impl HubController {
     pub fn start(local_info: PeerInfo) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let connected = Arc::new(Mutex::new(HashMap::new()));
+        let latencies = Arc::new(Mutex::new(HashMap::new()));
+        let thumbnails = Arc::new(Mutex::new(HashMap::new()));
         let controller = Self {
             cmd_tx: cmd_tx.clone(),
             connected: connected.clone(),
+            latencies: latencies.clone(),
+            thumbnails: thumbnails.clone(),
         };
-        tokio::spawn(run_hub_loop(local_info, cmd_tx, cmd_rx, connected));
+        tokio::spawn(run_hub_loop(
+            local_info,
+            cmd_tx,
+            cmd_rx,
+            connected,
+            latencies,
+            thumbnails,
+        ));
         controller
     }
 
@@ -80,6 +96,14 @@ impl HubController {
     pub fn connected_peers(&self) -> HashMap<ScreenEdge, String> {
         self.connected.lock().unwrap().clone()
     }
+
+    pub fn peer_latencies(&self) -> HashMap<ScreenEdge, u64> {
+        self.latencies.lock().unwrap().clone()
+    }
+
+    pub fn peer_thumbnails(&self) -> HashMap<ScreenEdge, Vec<u8>> {
+        self.thumbnails.lock().unwrap().clone()
+    }
 }
 
 async fn run_hub_loop(
@@ -87,6 +111,8 @@ async fn run_hub_loop(
     cmd_tx: mpsc::UnboundedSender<HubCommand>,
     mut cmd_rx: mpsc::UnboundedReceiver<HubCommand>,
     connected_snapshot: Arc<Mutex<HashMap<ScreenEdge, String>>>,
+    latencies_snapshot: Arc<Mutex<HashMap<ScreenEdge, u64>>>,
+    thumbnails_snapshot: Arc<Mutex<HashMap<ScreenEdge, Vec<u8>>>>,
 ) {
     let local_display = primary_display();
     let mut clipboard = SystemClipboard::new().ok();
@@ -109,9 +135,24 @@ async fn run_hub_loop(
     let mut peers: HashMap<ScreenEdge, AttachedPeer> = HashMap::new();
     let mut active_edge: Option<ScreenEdge> = None;
     let mut clip_tick = tokio::time::interval(Duration::from_millis(CLIPBOARD_POLL_MS));
+    let mut ping_tick = tokio::time::interval(Duration::from_secs(PING_INTERVAL_SECS));
+    let mut thumb_tick = tokio::time::interval(Duration::from_secs(THUMBNAIL_INTERVAL_SECS));
 
     loop {
         tokio::select! {
+            _ = ping_tick.tick() => {
+                let ts = now_ms();
+                for peer in peers.values() {
+                    let _ = peer.control_tx.send(ControlMessage::Ping(ts));
+                }
+            }
+            _ = thumb_tick.tick() => {
+                for peer in peers.values() {
+                    let _ = peer.control_tx.send(ControlMessage::RequestThumbnail {
+                        max_width: THUMBNAIL_MAX_WIDTH,
+                    });
+                }
+            }
             _ = clip_tick.tick() => {
                 if peers.is_empty() {
                     continue;
@@ -229,6 +270,8 @@ async fn run_hub_loop(
                             old.reader_task.abort();
                         }
                         connected_snapshot.lock().unwrap().remove(&edge);
+                        latencies_snapshot.lock().unwrap().remove(&edge);
+                        thumbnails_snapshot.lock().unwrap().remove(&edge);
                         if active_edge == Some(edge) {
                             active_edge = None;
                             if let Some(handle) = &capture_handle {
@@ -241,6 +284,10 @@ async fn run_hub_loop(
                             ControlMessage::Hello(info) => {
                                 if let Some(peer) = peers.get_mut(&edge) {
                                     peer.remote_os = Some(info.os);
+                                    let _ = peer.control_tx.send(ControlMessage::Ping(now_ms()));
+                                    let _ = peer.control_tx.send(ControlMessage::RequestThumbnail {
+                                        max_width: THUMBNAIL_MAX_WIDTH,
+                                    });
                                 }
                             }
                             ControlMessage::LeaveScreen if active_edge == Some(edge) => {
@@ -281,6 +328,13 @@ async fn run_hub_loop(
                                 if let Some(peer) = peers.get(&edge) {
                                     let _ = peer.control_tx.send(ControlMessage::Pong(seq));
                                 }
+                            }
+                            ControlMessage::Pong(sent_ms) => {
+                                let rtt = now_ms().saturating_sub(sent_ms);
+                                latencies_snapshot.lock().unwrap().insert(edge, rtt);
+                            }
+                            ControlMessage::Thumbnail { jpeg, .. } => {
+                                thumbnails_snapshot.lock().unwrap().insert(edge, jpeg);
                             }
                             _ => {}
                         }
@@ -323,6 +377,13 @@ pub fn remap_input_event(
         },
         other => other,
     }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {

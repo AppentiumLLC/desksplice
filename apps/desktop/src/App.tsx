@@ -21,6 +21,7 @@ interface LocalStatus {
   host_running: boolean;
   permissions: PermissionStatus;
   connected_edges: Partial<Record<Edge, string>>;
+  peer_latencies: Partial<Record<Edge, number>>;
 }
 
 interface LanPeer {
@@ -73,6 +74,7 @@ export default function App() {
   const [quality, setQuality] = useState(70);
   const [statusMsg, setStatusMsg] = useState("");
   const [activity, setActivity] = useState<string[]>([]);
+  const [thumbnails, setThumbnails] = useState<Partial<Record<Edge, string>>>({});
   const [windowPicker, setWindowPicker] = useState<{
     peer: TrustedPeer;
     monitors: RemoteMonitor[];
@@ -95,6 +97,12 @@ export default function App() {
       setLocal(info);
       setPeers(saved);
       setLanPeers(nearby);
+      if (Object.keys(info.connected_edges).length > 0) {
+        const thumbs = await invoke<Partial<Record<Edge, string>>>("get_peer_thumbnails");
+        setThumbnails(thumbs);
+      } else {
+        setThumbnails({});
+      }
       if (!selectedPeer && saved.length > 0) {
         setSelectedPeer(saved[0].name);
       }
@@ -402,6 +410,8 @@ export default function App() {
             {EDGE_SLOTS.map(({ edge: slotEdge, gridArea }) => {
               const peer = peerAt(slotEdge);
               const isLinked = Boolean(local?.connected_edges?.[slotEdge]);
+              const rtt = local?.peer_latencies?.[slotEdge];
+              const thumb = isLinked ? thumbnails[slotEdge] : undefined;
               return (
                 <div
                   key={slotEdge}
@@ -415,8 +425,17 @@ export default function App() {
                     if (found) movePeerToEdge(found, slotEdge);
                   }}
                 >
+                  {thumb && <img className="slot-thumb" src={thumb} alt="" />}
                   <strong>{peer ? peer.name : slotEdge}</strong>
-                  <span>{isLinked ? "● Connected" : peer ? peer.addr : "Drop or select"}</span>
+                  <span>
+                    {isLinked
+                      ? rtt !== undefined
+                        ? `● ${rtt} ms`
+                        : "● Connected"
+                      : peer
+                        ? peer.addr
+                        : "Drop or select"}
+                  </span>
                 </div>
               );
             })}
@@ -462,6 +481,7 @@ export default function App() {
           ) : (
             peers.map((peer) => {
               const isActive = local?.connected_edges?.[peer.edge] === peer.addr;
+              const rtt = local?.peer_latencies?.[peer.edge];
               return (
                 <div
                   key={peer.name}
@@ -473,7 +493,8 @@ export default function App() {
                   <div>
                     <strong>{peer.name}</strong>
                     <div className="meta">
-                      {peer.addr} · {peer.edge} edge {isActive ? "· ● Live" : ""}
+                      {peer.addr} · {peer.edge} edge{" "}
+                      {isActive ? (rtt !== undefined ? `· ● ${rtt} ms` : "· ● Live") : ""}
                     </div>
                   </div>
                   <div className="peer-actions">

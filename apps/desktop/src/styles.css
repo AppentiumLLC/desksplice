@@ -119,6 +119,8 @@ body {
 }
 
 .slot {
+  position: relative;
+  overflow: hidden;
   width: 100%;
   height: 100%;
   border-radius: 8px;
@@ -131,6 +133,23 @@ body {
   color: var(--muted);
   cursor: pointer;
   transition: border-color 0.15s, background 0.15s;
+}
+
+.slot > strong,
+.slot > span {
+  position: relative;
+  z-index: 1;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+}
+
+.slot-thumb {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.38;
+  pointer-events: none;
 }
 
 .slot.local {

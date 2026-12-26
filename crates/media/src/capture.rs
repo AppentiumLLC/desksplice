@@ -1,5 +1,5 @@
 use image::codecs::jpeg::JpegEncoder;
-use image::{ColorType, DynamicImage};
+use image::{ColorType, DynamicImage, RgbaImage, imageops::FilterType};
 use onedesktop_protocol::{DisplayRect, MonitorInfo, VideoCodec, VideoFrameHeader, WindowInfo};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -151,6 +151,25 @@ pub fn capture_monitor_rgba(monitor_index: Option<u32>) -> Result<DecodedFrame, 
 
 pub fn capture_primary_screen_rgba() -> Result<DecodedFrame, MediaError> {
     capture_monitor_rgba(None)
+}
+
+pub fn capture_thumbnail_jpeg(max_width: u32, quality: u8) -> Result<(u32, u32, Vec<u8>), MediaError> {
+    let frame = capture_monitor_rgba(None)?;
+    let img = RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+        .ok_or_else(|| MediaError::Codec("invalid RGBA buffer dimensions".into()))?;
+    let max_w = max_width.max(1);
+    let (width, height, rgba) = if img.width() > max_w {
+        let ratio = max_w as f32 / img.width() as f32;
+        let target_h = ((img.height() as f32 * ratio).round() as u32).max(1);
+        let resized = DynamicImage::ImageRgba8(img)
+            .resize_exact(max_w, target_h, FilterType::Triangle)
+            .to_rgba8();
+        (resized.width(), resized.height(), resized.into_raw())
+    } else {
+        (img.width(), img.height(), img.into_raw())
+    };
+    let encoded = encode_rgba_jpeg(width, height, &rgba, quality)?;
+    Ok((width, height, encoded.payload))
 }
 
 pub fn capture_window_rgba(window_id: u32) -> Result<DecodedFrame, MediaError> {

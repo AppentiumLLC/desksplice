@@ -33,6 +33,7 @@ struct LocalStatus {
     host_running: bool,
     permissions: PermissionStatus,
     connected_edges: HashMap<ScreenEdge, String>,
+    peer_latencies: HashMap<ScreenEdge, u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -152,7 +153,42 @@ fn get_status(state: State<'_, AppState>) -> LocalStatus {
         host_running: *state.host_running.lock().unwrap(),
         permissions: check_permissions(),
         connected_edges: state.hub.connected_peers(),
+        peer_latencies: state.hub.peer_latencies(),
     }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[tauri::command]
+fn get_peer_thumbnails(state: State<'_, AppState>) -> HashMap<ScreenEdge, String> {
+    state
+        .hub
+        .peer_thumbnails()
+        .into_iter()
+        .map(|(edge, jpeg)| (edge, format!("data:image/jpeg;base64,{}", encode_base64(&jpeg))))
+        .collect()
 }
 
 #[tauri::command]
@@ -566,6 +602,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            get_peer_thumbnails,
             add_from_invite,
             open_permission_settings,
             list_lan_peers,
