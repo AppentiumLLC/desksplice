@@ -1,4 +1,4 @@
-use onedesktop_protocol::ScreenEdge;
+use desksplice_protocol::ScreenEdge;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,11 +20,11 @@ pub struct TrustedPeer {
 }
 
 pub fn encode_invite(name: &str, addr: SocketAddr, fingerprint: &str) -> String {
-    format!("onedesktop://{name}@{addr}?fp={fingerprint}")
+    format!("desksplice://{name}@{addr}?fp={fingerprint}")
 }
 
 pub fn decode_invite(uri: &str) -> Option<(String, SocketAddr, String)> {
-    let rest = uri.trim().strip_prefix("onedesktop://")?;
+    let rest = uri.trim().strip_prefix("desksplice://")?;
     let (authority, query) = rest.split_once("?fp=")?;
     let (name, addr_str) = authority.split_once('@')?;
     let addr: SocketAddr = addr_str.parse().ok()?;
@@ -46,7 +46,7 @@ impl AppConfig {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("onedesktop")
+        base.join("desksplice")
     }
 
     pub fn path() -> PathBuf {
@@ -56,8 +56,8 @@ impl AppConfig {
     pub fn downloads_dir() -> PathBuf {
         std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|h| PathBuf::from(h).join("Downloads").join("OneDesktop"))
-            .unwrap_or_else(|| PathBuf::from("OneDesktopDownloads"))
+            .map(|h| PathBuf::from(h).join("Downloads").join("DeskSplice"))
+            .unwrap_or_else(|| PathBuf::from("DeskSpliceDownloads"))
     }
 
     pub fn load() -> Self {

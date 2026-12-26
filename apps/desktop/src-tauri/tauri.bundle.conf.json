@@ -1,5 +1,5 @@
 {
   "bundle": {
-    "externalBin": ["binaries/onedesktopd"]
+    "externalBin": ["binaries/deskspliced"]
   }
 }

@@ -1,5 +1,5 @@
 [package]
-name = "onedesktop-net"
+name = "desksplice-net"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 bytes.workspace = true
 mdns-sd.workspace = true
-onedesktop-protocol = { path = "../protocol" }
+desksplice-protocol = { path = "../protocol" }
 quinn.workspace = true
 rcgen.workspace = true
 rustls.workspace = true

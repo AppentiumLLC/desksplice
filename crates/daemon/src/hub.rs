@@ -1,9 +1,9 @@
 use crate::session::{check_edge_cross, entry_point};
-use onedesktop_net::{InputChannel, PeerSession};
-use onedesktop_platform::{
+use desksplice_net::{InputChannel, PeerSession};
+use desksplice_platform::{
     CaptureEvent, CaptureHandle, SystemClipboard, primary_display, start_input_capture,
 };
-use onedesktop_protocol::{ControlMessage, InputEvent, KeyCode, OsKind, PeerInfo, ScreenEdge};
+use desksplice_protocol::{ControlMessage, InputEvent, KeyCode, OsKind, PeerInfo, ScreenEdge};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

@@ -1,5 +1,5 @@
 use crate::capture::{DecodedFrame, EncodedFrame, MediaError};
-use onedesktop_protocol::{VideoCodec, VideoFrameHeader};
+use desksplice_protocol::{VideoCodec, VideoFrameHeader};
 use openh264::decoder::Decoder;
 use openh264::encoder::{Encoder, EncoderConfig};
 use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource};

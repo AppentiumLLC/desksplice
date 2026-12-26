@@ -1,5 +1,5 @@
 [package]
-name = "onedesktop-desktop"
+name = "desksplice-desktop"
 version = "0.1.0"
 edition = "2024"
 
@@ -7,10 +7,10 @@ edition = "2024"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-onedesktop-daemon = { path = "../../../crates/daemon" }
-onedesktop-net = { path = "../../../crates/net" }
-onedesktop-platform = { path = "../../../crates/platform" }
-onedesktop-protocol = { path = "../../../crates/protocol" }
+desksplice-daemon = { path = "../../../crates/daemon" }
+desksplice-net = { path = "../../../crates/net" }
+desksplice-platform = { path = "../../../crates/platform" }
+desksplice-protocol = { path = "../../../crates/protocol" }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 tauri = { version = "2", features = ["tray-icon"] }

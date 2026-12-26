@@ -1,6 +1,6 @@
 use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, DynamicImage, RgbaImage, imageops::FilterType};
-use onedesktop_protocol::{DisplayRect, MonitorInfo, VideoCodec, VideoFrameHeader, WindowInfo};
+use desksplice_protocol::{DisplayRect, MonitorInfo, VideoCodec, VideoFrameHeader, WindowInfo};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use xcap::{Monitor, Window};

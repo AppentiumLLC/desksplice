@@ -1,19 +1,19 @@
 [package]
-name = "onedesktop-daemon"
+name = "desksplice-daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "onedesktopd"
+name = "deskspliced"
 path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-onedesktop-media = { path = "../media" }
-onedesktop-net = { path = "../net" }
-onedesktop-platform = { path = "../platform" }
-onedesktop-protocol = { path = "../protocol" }
+desksplice-media = { path = "../media" }
+desksplice-net = { path = "../net" }
+desksplice-platform = { path = "../platform" }
+desksplice-protocol = { path = "../protocol" }
 serde.workspace = true
 tokio.workspace = true
 toml.workspace = true

@@ -1,12 +1,12 @@
 [package]
-name = "onedesktop-media"
+name = "desksplice-media"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 image.workspace = true
-onedesktop-protocol = { path = "../protocol" }
+desksplice-protocol = { path = "../protocol" }
 openh264.workspace = true
 pollster.workspace = true
 thiserror.workspace = true

@@ -4,7 +4,7 @@ use std::net::{IpAddr, UdpSocket};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-pub const SERVICE_TYPE: &str = "_onedesktop._udp.local.";
+pub const SERVICE_TYPE: &str = "_desksplice._udp.local.";
 
 pub fn local_lan_ip() -> Option<IpAddr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;

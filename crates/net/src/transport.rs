@@ -1,6 +1,6 @@
 use crate::identity::{DeviceIdentity, PeerCertVerifier};
 use bytes::Bytes;
-use onedesktop_protocol::{
+use desksplice_protocol::{
     ControlMessage, FileMeta, InputEvent, ProtocolError, VideoFrameHeader, decode_datagram,
     encode_datagram, encode_frame,
 };
@@ -13,7 +13,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const ALPN_ONEDESKTOP: &[u8] = b"onedesktop/1";
+const ALPN_DESKSPLICE: &[u8] = b"desksplice/1";
 const STREAM_TAG_VIDEO: u8 = 1;
 const STREAM_TAG_FILE: u8 = 2;
 const FILE_CHUNK_BYTES: usize = 64 * 1024;
@@ -63,7 +63,7 @@ impl ControlChannel {
         let mut len_buf = [0u8; 4];
         self.recv.read_exact(&mut len_buf).await?;
         let len = u32::from_be_bytes(len_buf) as usize;
-        if len > onedesktop_protocol::codec::MAX_FRAME_BYTES {
+        if len > desksplice_protocol::codec::MAX_FRAME_BYTES {
             return Err(NetError::Protocol(ProtocolError::FrameTooLarge(len)));
         }
         let mut payload = vec![0u8; len];
@@ -98,14 +98,14 @@ impl VideoReceiver {
         let mut len_buf = [0u8; 4];
         self.recv.read_exact(&mut len_buf).await?;
         let header_len = u32::from_be_bytes(len_buf) as usize;
-        if header_len > onedesktop_protocol::codec::MAX_FRAME_BYTES {
+        if header_len > desksplice_protocol::codec::MAX_FRAME_BYTES {
             return Err(NetError::Protocol(ProtocolError::FrameTooLarge(header_len)));
         }
         let mut header_bytes = vec![0u8; header_len];
         self.recv.read_exact(&mut header_bytes).await?;
         let header: VideoFrameHeader = decode_datagram(&header_bytes)?;
         let payload_len = header.payload_len as usize;
-        if payload_len > onedesktop_protocol::codec::MAX_FRAME_BYTES * 4 {
+        if payload_len > desksplice_protocol::codec::MAX_FRAME_BYTES * 4 {
             return Err(NetError::Protocol(ProtocolError::FrameTooLarge(payload_len)));
         }
         let mut payload = vec![0u8; payload_len];
@@ -128,7 +128,7 @@ impl FileReceiver {
         let mut len_buf = [0u8; 4];
         self.recv.read_exact(&mut len_buf).await?;
         let meta_len = u32::from_be_bytes(len_buf) as usize;
-        if meta_len > onedesktop_protocol::codec::MAX_FRAME_BYTES {
+        if meta_len > desksplice_protocol::codec::MAX_FRAME_BYTES {
             return Err(NetError::Protocol(ProtocolError::FrameTooLarge(meta_len)));
         }
         let mut meta_bytes = vec![0u8; meta_len];
@@ -260,7 +260,7 @@ impl QuicServer {
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(vec![identity.cert_der.clone()], identity.key_der.clone_key())?;
-        tls.alpn_protocols = vec![ALPN_ONEDESKTOP.to_vec()];
+        tls.alpn_protocols = vec![ALPN_DESKSPLICE.to_vec()];
 
         let quic_tls = QuicServerConfig::try_from(tls)
             .map_err(|e| rustls::Error::General(e.to_string()))?;
@@ -307,7 +307,7 @@ impl QuicClient {
             .dangerous()
             .with_custom_certificate_verifier(PeerCertVerifier::new(expected_fingerprint))
             .with_no_client_auth();
-        tls.alpn_protocols = vec![ALPN_ONEDESKTOP.to_vec()];
+        tls.alpn_protocols = vec![ALPN_DESKSPLICE.to_vec()];
 
         let quic_tls = QuicClientConfig::try_from(tls)
             .map_err(|e| rustls::Error::General(e.to_string()))?;
@@ -325,10 +325,10 @@ impl QuicClient {
         let mut endpoint = Endpoint::client(bind_addr)?;
         endpoint.set_default_client_config(client_config);
 
-        let connection = endpoint.connect(addr, "onedesktop.local")?.await?;
+        let connection = endpoint.connect(addr, "desksplice.local")?.await?;
         let (mut send, recv) = connection.open_bi().await?;
         // Flush a 3-byte magic so the peer's accept_bi() completes immediately.
-        send.write_all(b"OD1").await?;
+        send.write_all(b"DS1").await?;
         Ok(PeerSession {
             control: ControlChannel { send, recv },
             input: InputChannel { connection },
@@ -339,7 +339,7 @@ impl QuicClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onedesktop_protocol::{DeviceId, OsKind, PeerInfo};
+    use desksplice_protocol::{DeviceId, OsKind, PeerInfo};
 
     #[tokio::test]
     async fn exchanges_control_and_input_over_quic() {
@@ -384,11 +384,11 @@ mod tests {
         let server = QuicServer::bind("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
         let addr = server.local_addr().unwrap();
 
-        let src_dir = std::env::temp_dir().join(format!("onedesktop-src-{}", uuid_suffix()));
-        let dst_dir = std::env::temp_dir().join(format!("onedesktop-dst-{}", uuid_suffix()));
+        let src_dir = std::env::temp_dir().join(format!("desksplice-src-{}", uuid_suffix()));
+        let dst_dir = std::env::temp_dir().join(format!("desksplice-dst-{}", uuid_suffix()));
         std::fs::create_dir_all(&src_dir).unwrap();
         let src_file = src_dir.join("hello.txt");
-        std::fs::write(&src_file, b"onedesktop file payload").unwrap();
+        std::fs::write(&src_file, b"desksplice file payload").unwrap();
 
         let dst_clone = dst_dir.clone();
         let server_task = tokio::spawn(async move {
@@ -408,7 +408,7 @@ mod tests {
         let (recv_meta, saved_path) = server_task.await.unwrap();
 
         assert_eq!(sent_meta, recv_meta);
-        assert_eq!(std::fs::read(&saved_path).unwrap(), b"onedesktop file payload");
+        assert_eq!(std::fs::read(&saved_path).unwrap(), b"desksplice file payload");
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);
     }

@@ -1,5 +1,5 @@
 use crate::{CaptureEvent, CaptureHandle, PlatformError};
-use onedesktop_protocol::DisplayRect;
+use desksplice_protocol::DisplayRect;
 use tokio::sync::mpsc;
 
 pub fn primary_display() -> DisplayRect {

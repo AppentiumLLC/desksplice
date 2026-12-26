@@ -341,7 +341,7 @@ export default function App() {
       <header className="header">
         <div>
           <div className="title-row">
-            <h1>OneDesktop</h1>
+            <h1>DeskSplice</h1>
             <span className={`pill ${local?.host_running ? "ok" : ""}`}>
               {local?.host_running ? `Host Online · :${local.port}` : "Starting Host..."}
             </span>
@@ -444,7 +444,7 @@ export default function App() {
           <h2>Nearby on Local Network (Auto-Discovered)</h2>
           {lanPeers.length === 0 ? (
             <div className="meta">
-              Scanning Wi-Fi/LAN for other OneDesktop computers...
+              Scanning Wi-Fi/LAN for other DeskSplice computers...
             </div>
           ) : (
             lanPeers.map((lan) => (
@@ -460,7 +460,7 @@ export default function App() {
 
           <div className="drop-hint">
             Tip: Drag &amp; drop any file onto this window to send it to{" "}
-            <strong>{selectedPeer ?? "your selected computer"}</strong> (saved to Downloads/OneDesktop).
+            <strong>{selectedPeer ?? "your selected computer"}</strong> (saved to Downloads/DeskSplice).
           </div>
           <div className="status">{statusMsg}</div>
           {activity.length > 0 && (
@@ -549,7 +549,7 @@ export default function App() {
           <form className="form" onSubmit={pairByInvite}>
             <input
               style={{ gridColumn: "1 / -1" }}
-              placeholder="Paste onedesktop://name@ip:41820?fp=..."
+              placeholder="Paste desksplice://name@ip:41820?fp=..."
               value={inviteInput}
               onChange={(e) => setInviteInput(e.target.value)}
             />

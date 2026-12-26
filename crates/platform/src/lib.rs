@@ -9,7 +9,7 @@ use arboard::ImageData;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder};
-use onedesktop_protocol::{DisplayRect, InputEvent, KeyCode, MouseButton};
+use desksplice_protocol::{DisplayRect, InputEvent, KeyCode, MouseButton};
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

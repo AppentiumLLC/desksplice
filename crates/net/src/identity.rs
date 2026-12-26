@@ -124,7 +124,7 @@ mod tests {
     #[test]
     fn persists_device_identity_across_reloads() {
         let dir = std::env::temp_dir().join(format!(
-            "onedesktop-id-{}",
+            "desksplice-id-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

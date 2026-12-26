@@ -1,10 +1,10 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use onedesktop_daemon::config::{AppConfig, TrustedPeer};
-use onedesktop_daemon::session;
-use onedesktop_media::{DecodedFrame, StreamDecoder, ViewerConfig, run_viewer};
-use onedesktop_net::{DeviceIdentity, IncomingStream, LanDiscovery, QuicClient, QuicServer};
-use onedesktop_platform::primary_display;
-use onedesktop_protocol::{ControlMessage, DeviceId, InputEvent, OsKind, PeerInfo, ScreenEdge};
+use desksplice_daemon::config::{AppConfig, TrustedPeer};
+use desksplice_daemon::session;
+use desksplice_media::{DecodedFrame, StreamDecoder, ViewerConfig, run_viewer};
+use desksplice_net::{DeviceIdentity, IncomingStream, LanDiscovery, QuicClient, QuicServer};
+use desksplice_platform::primary_display;
+use desksplice_protocol::{ControlMessage, DeviceId, InputEvent, OsKind, PeerInfo, ScreenEdge};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,7 +31,7 @@ impl From<EdgeArg> for ScreenEdge {
 }
 
 #[derive(Parser)]
-#[command(name = "onedesktopd", about = "OneDesktop background daemon")]
+#[command(name = "deskspliced", about = "DeskSplice background daemon")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -103,7 +103,7 @@ enum Command {
 fn default_device_name() -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "onedesktop-node".into())
+        .unwrap_or_else(|_| "desksplice-node".into())
 }
 
 fn build_local_peer_info(id: DeviceId, name: String) -> PeerInfo {
@@ -346,9 +346,9 @@ fn run_view(
     });
 
     let title = match (window_id, monitor_index) {
-        (Some(id), _) => format!("OneDesktop — {addr} (window {id})"),
-        (None, Some(idx)) => format!("OneDesktop — {addr} (monitor {idx})"),
-        (None, None) => format!("OneDesktop — {addr}"),
+        (Some(id), _) => format!("DeskSplice — {addr} (window {id})"),
+        (None, Some(idx)) => format!("DeskSplice — {addr} (monitor {idx})"),
+        (None, None) => format!("DeskSplice — {addr}"),
     };
     run_viewer(
         ViewerConfig {

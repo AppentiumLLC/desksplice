@@ -1,14 +1,14 @@
 use crate::config::AppConfig;
-use onedesktop_media::{
+use desksplice_media::{
     H264StreamEncoder, capture_monitor_rgba, capture_thumbnail_jpeg, capture_window_rgba,
     list_monitors, list_windows,
 };
-use onedesktop_net::{IncomingStream, InputChannel, PeerSession};
-use onedesktop_platform::{
+use desksplice_net::{IncomingStream, InputChannel, PeerSession};
+use desksplice_platform::{
     CaptureEvent, CaptureHandle, SystemClipboard, SystemInputInjector, primary_display,
     start_input_capture,
 };
-use onedesktop_protocol::{ControlMessage, DisplayRect, InputEvent, PeerInfo, ScreenEdge};
+use desksplice_protocol::{ControlMessage, DisplayRect, InputEvent, PeerInfo, ScreenEdge};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{info, warn};

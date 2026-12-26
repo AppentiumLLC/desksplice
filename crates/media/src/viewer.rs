@@ -1,5 +1,5 @@
 use crate::capture::{DecodedFrame, MediaError};
-use onedesktop_protocol::{InputEvent, KeyCode, MouseButton};
+use desksplice_protocol::{InputEvent, KeyCode, MouseButton};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 use winit::application::ApplicationHandler;

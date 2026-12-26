@@ -1126,6 +1126,93 @@ dependencies = [
 ]
 
 [[package]]
+name = "desksplice-daemon"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "desksplice-media",
+ "desksplice-net",
+ "desksplice-platform",
+ "desksplice-protocol",
+ "serde",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "desksplice-desktop"
+version = "0.1.0"
+dependencies = [
+ "desksplice-daemon",
+ "desksplice-net",
+ "desksplice-platform",
+ "desksplice-protocol",
+ "rfd",
+ "serde",
+ "tauri",
+ "tauri-build",
+ "tokio",
+]
+
+[[package]]
+name = "desksplice-media"
+version = "0.1.0"
+dependencies = [
+ "desksplice-protocol",
+ "image 0.25.10",
+ "openh264",
+ "pollster",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "wgpu",
+ "winit",
+ "xcap",
+]
+
+[[package]]
+name = "desksplice-net"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "desksplice-protocol",
+ "mdns-sd",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "sha2 0.10.9",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "desksplice-platform"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "desksplice-protocol",
+ "enigo",
+ "image 0.25.10",
+ "serde",
+ "thiserror 2.0.24",
+ "tokio",
+ "windows 0.58.0",
+]
+
+[[package]]
+name = "desksplice-protocol"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "thiserror 2.0.24",
+ "uuid",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3553,93 +3640,6 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
-
-[[package]]
-name = "onedesktop-daemon"
-version = "0.1.0"
-dependencies = [
- "clap",
- "onedesktop-media",
- "onedesktop-net",
- "onedesktop-platform",
- "onedesktop-protocol",
- "serde",
- "tokio",
- "toml 0.8.23",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "onedesktop-desktop"
-version = "0.1.0"
-dependencies = [
- "onedesktop-daemon",
- "onedesktop-net",
- "onedesktop-platform",
- "onedesktop-protocol",
- "rfd",
- "serde",
- "tauri",
- "tauri-build",
- "tokio",
-]
-
-[[package]]
-name = "onedesktop-media"
-version = "0.1.0"
-dependencies = [
- "image 0.25.10",
- "onedesktop-protocol",
- "openh264",
- "pollster",
- "thiserror 2.0.24",
- "tokio",
- "tracing",
- "wgpu",
- "winit",
- "xcap",
-]
-
-[[package]]
-name = "onedesktop-net"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "mdns-sd",
- "onedesktop-protocol",
- "quinn",
- "rcgen",
- "rustls",
- "sha2 0.10.9",
- "thiserror 2.0.24",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "onedesktop-platform"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "enigo",
- "image 0.25.10",
- "onedesktop-protocol",
- "serde",
- "thiserror 2.0.24",
- "tokio",
- "windows 0.58.0",
-]
-
-[[package]]
-name = "onedesktop-protocol"
-version = "0.1.0"
-dependencies = [
- "postcard",
- "serde",
- "thiserror 2.0.24",
- "uuid",
-]
 
 [[package]]
 name = "openh264"

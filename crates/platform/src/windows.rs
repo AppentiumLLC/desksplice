@@ -1,5 +1,5 @@
 use crate::{CaptureEvent, CaptureHandle, PlatformError};
-use onedesktop_protocol::{DisplayRect, InputEvent, KeyCode, MouseButton};
+use desksplice_protocol::{DisplayRect, InputEvent, KeyCode, MouseButton};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
@@ -46,7 +46,7 @@ pub fn start_input_capture() -> Result<(CaptureHandle, mpsc::UnboundedReceiver<C
     });
 
     std::thread::Builder::new()
-        .name("onedesktop-windows-hook".into())
+        .name("desksplice-windows-hook".into())
         .spawn(move || unsafe {
             let _mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0);
             let _kbd = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0);

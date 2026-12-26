@@ -1,11 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use onedesktop_daemon::config::{AppConfig, TrustedPeer, decode_invite, encode_invite};
-use onedesktop_daemon::hub::HubController;
-use onedesktop_daemon::session::run_peer_session;
-use onedesktop_net::{DeviceIdentity, LanDiscovery, QuicClient, QuicServer, local_lan_ip};
-use onedesktop_platform::{PermissionStatus, check_permissions, primary_display};
-use onedesktop_protocol::{
+use desksplice_daemon::config::{AppConfig, TrustedPeer, decode_invite, encode_invite};
+use desksplice_daemon::hub::HubController;
+use desksplice_daemon::session::run_peer_session;
+use desksplice_net::{DeviceIdentity, LanDiscovery, QuicClient, QuicServer, local_lan_ip};
+use desksplice_platform::{PermissionStatus, check_permissions, primary_display};
+use desksplice_protocol::{
     ControlMessage, DeviceId, MonitorInfo, OsKind, PeerInfo, ScreenEdge, WindowInfo,
 };
 use serde::Serialize;
@@ -57,7 +57,7 @@ struct AppState {
 fn default_device_name() -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "OneDesktop-Node".into())
+        .unwrap_or_else(|_| "DeskSplice-Node".into())
 }
 
 fn local_peer_info(state: &AppState) -> PeerInfo {
@@ -88,7 +88,7 @@ fn find_sidecar_in(dir: &Path) -> Option<PathBuf> {
         } else {
             !name.ends_with(".exe")
         };
-        if path.is_file() && name.starts_with("onedesktopd") && os_ok {
+        if path.is_file() && name.starts_with("deskspliced") && os_ok {
             return Some(path);
         }
     }
@@ -97,9 +97,9 @@ fn find_sidecar_in(dir: &Path) -> Option<PathBuf> {
 
 fn locate_viewer_binary() -> PathBuf {
     const BIN_NAME: &str = if cfg!(target_os = "windows") {
-        "onedesktopd.exe"
+        "deskspliced.exe"
     } else {
-        "onedesktopd"
+        "deskspliced"
     };
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -194,7 +194,7 @@ fn get_peer_thumbnails(state: State<'_, AppState>) -> HashMap<ScreenEdge, String
 #[tauri::command]
 fn add_from_invite(uri: String, edge: ScreenEdge) -> Result<TrustedPeer, String> {
     let (name, addr, fingerprint) =
-        decode_invite(&uri).ok_or_else(|| "invalid invite link (expected onedesktop://name@ip:port?fp=...)".to_string())?;
+        decode_invite(&uri).ok_or_else(|| "invalid invite link (expected desksplice://name@ip:port?fp=...)".to_string())?;
     let peer = TrustedPeer {
         name,
         addr,
@@ -581,7 +581,7 @@ fn main() {
             }
         })
         .setup(|app| {
-            let show = MenuItem::with_id(app, "show", "Open OneDesktop", true, None::<&str>)?;
+            let show = MenuItem::with_id(app, "show", "Open DeskSplice", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
             let _tray = TrayIconBuilder::new()
@@ -619,5 +619,5 @@ fn main() {
             open_remote_viewer
         ])
         .run(tauri::generate_context!())
-        .expect("error while running OneDesktop");
+        .expect("error while running DeskSplice");
 }

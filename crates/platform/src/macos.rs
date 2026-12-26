@@ -1,5 +1,5 @@
 use crate::{CaptureEvent, CaptureHandle, PermissionStatus, PlatformError};
-use onedesktop_protocol::{DisplayRect, InputEvent, KeyCode, MouseButton};
+use desksplice_protocol::{DisplayRect, InputEvent, KeyCode, MouseButton};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
@@ -167,7 +167,7 @@ pub fn start_input_capture() -> Result<(CaptureHandle, mpsc::UnboundedReceiver<C
     let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
     std::thread::Builder::new()
-        .name("onedesktop-macos-tap".into())
+        .name("desksplice-macos-tap".into())
         .spawn(move || {
             let mask: u64 = (1 << K_CG_EVENT_LEFT_MOUSE_DOWN)
                 | (1 << K_CG_EVENT_LEFT_MOUSE_UP)
