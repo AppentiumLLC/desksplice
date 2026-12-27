@@ -1,13 +1,16 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use desksplice_daemon::config::{AppConfig, TrustedPeer};
+use desksplice_daemon::hub::remap_input_event;
 use desksplice_daemon::session;
 use desksplice_media::{DecodedFrame, StreamDecoder, ViewerConfig, run_viewer};
 use desksplice_net::{DeviceIdentity, IncomingStream, LanDiscovery, QuicClient, QuicServer};
 use desksplice_platform::primary_display;
-use desksplice_protocol::{ControlMessage, DeviceId, InputEvent, OsKind, PeerInfo, ScreenEdge};
+use desksplice_protocol::{
+    ControlMessage, DeviceId, DisplayRect, InputEvent, OsKind, PeerInfo, ScreenEdge,
+};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
@@ -265,7 +268,7 @@ async fn run_serve(
                 info!("peer connected from {}", peer_session.remote_addr());
                 let local_info = build_local_peer_info(device_id, name.clone());
                 tokio::spawn(async move {
-                    if let Err(err) = session::run_peer_session(peer_session, local_info, peer_edge).await {
+                    if let Err(err) = session::run_host_session(peer_session, local_info).await {
                         warn!("session ended: {err}");
                     }
                 });
@@ -342,6 +345,7 @@ fn run_view(
     };
     let (frame_tx, frame_rx) = watch::channel::<Option<Arc<DecodedFrame>>>(None);
     let (status_tx, status_rx) = watch::channel::<String>(format!("{title} · Connecting..."));
+    let (remote_display_tx, remote_display_rx) = watch::channel::<Option<DisplayRect>>(None);
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
 
     let base_title = title.clone();
@@ -383,10 +387,21 @@ fn run_view(
         }
         let _ = status_tx.send(format!("{base_title} · Waiting for video..."));
 
-        // Drain incoming control messages and answer Pings so the control stream stays healthy.
+        let remote_os: Arc<Mutex<Option<OsKind>>> = Arc::new(Mutex::new(None));
+        let remote_os_ctrl = remote_os.clone();
+
+        // Drain incoming control messages, capture remote display bounds/OS, and answer Pings.
         tokio::spawn(async move {
             loop {
                 match control.recv().await {
+                    Ok(ControlMessage::Hello(peer)) => {
+                        if let Ok(mut guard) = remote_os_ctrl.lock() {
+                            *guard = Some(peer.os);
+                        }
+                        if let Some(display) = peer.displays.first().copied() {
+                            let _ = remote_display_tx.send(Some(display));
+                        }
+                    }
                     Ok(ControlMessage::Ping(seq)) => {
                         if control.send(&ControlMessage::Pong(seq)).await.is_err() {
                             break;
@@ -399,9 +414,12 @@ fn run_view(
         });
 
         let input_sender = input.clone();
+        let local_os = OsKind::current();
         tokio::spawn(async move {
             while let Some(ev) = input_rx.recv().await {
-                if input_sender.send(&ev).is_err() {
+                let peer_os = remote_os.lock().ok().and_then(|g| *g);
+                let mapped = remap_input_event(ev, local_os, peer_os, true);
+                if input_sender.send(&mapped).is_err() {
                     break;
                 }
             }
@@ -456,6 +474,7 @@ fn run_view(
         },
         frame_rx,
         status_rx,
+        remote_display_rx,
         input_tx,
     )?;
     Ok(())

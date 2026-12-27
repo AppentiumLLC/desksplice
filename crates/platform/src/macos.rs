@@ -67,6 +67,7 @@ const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1: u32 = 11;
 const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2: u32 = 12;
+const K_CG_EVENT_SOURCE_UNIX_PROCESS_ID: u32 = 41;
 
 const FLAG_SHIFT: u64 = 1 << 17;
 const FLAG_CONTROL: u64 = 1 << 18;
@@ -239,6 +240,12 @@ extern "C" fn event_tap_callback(
         || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
     {
         unsafe { CGEventTapEnable(ctx.tap_port, true) };
+        return event;
+    }
+
+    // Never intercept or swallow synthetic events injected by DeskSplice itself (e.g. remote viewer input).
+    let src_pid = unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID) };
+    if src_pid == std::process::id() as i64 {
         return event;
     }
 

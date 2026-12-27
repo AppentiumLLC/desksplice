@@ -2,7 +2,7 @@
 
 use desksplice_daemon::config::{AppConfig, TrustedPeer, decode_invite, encode_invite};
 use desksplice_daemon::hub::HubController;
-use desksplice_daemon::session::run_peer_session;
+use desksplice_daemon::session::run_host_session;
 use desksplice_net::{DeviceIdentity, LanDiscovery, QuicClient, QuicServer, local_lan_ip};
 use desksplice_platform::{PermissionStatus, check_permissions, primary_display};
 use desksplice_protocol::{
@@ -587,13 +587,6 @@ fn main() {
         };
         *host_flag.lock().unwrap() = true;
         while let Ok(session) = server.accept().await {
-            let peer_ip = session.remote_addr().ip();
-            let edge = AppConfig::load()
-                .peers
-                .into_iter()
-                .find(|p| p.addr.ip() == peer_ip)
-                .map(|p| p.edge)
-                .unwrap_or(ScreenEdge::Left);
             let local_info = PeerInfo {
                 id: device_id,
                 name: host_name.clone(),
@@ -601,7 +594,7 @@ fn main() {
                 displays: vec![primary_display()],
             };
             tauri::async_runtime::spawn(async move {
-                let _ = run_peer_session(session, local_info, edge).await;
+                let _ = run_host_session(session, local_info).await;
             });
         }
     });

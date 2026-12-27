@@ -67,10 +67,26 @@ pub fn entry_point(display: DisplayRect, edge: ScreenEdge, normalized_pos: f32) 
     }
 }
 
+pub async fn run_host_session(
+    session: PeerSession,
+    local_info: PeerInfo,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_session_inner(session, local_info, ScreenEdge::Left, false).await
+}
+
 pub async fn run_peer_session(
     session: PeerSession,
     local_info: PeerInfo,
     peer_edge: ScreenEdge,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_session_inner(session, local_info, peer_edge, true).await
+}
+
+async fn run_session_inner(
+    session: PeerSession,
+    local_info: PeerInfo,
+    peer_edge: ScreenEdge,
+    enable_local_capture: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (mut control, input) = session.split();
     control.send(&ControlMessage::Hello(local_info)).await?;
@@ -82,16 +98,27 @@ pub async fn run_peer_session(
         .and_then(|cb| cb.get_text().ok())
         .unwrap_or_default();
     let mut last_image_hash: Option<u64> = None;
-    let mut injector = SystemInputInjector::new().ok();
+    let mut injector = match SystemInputInjector::new() {
+        Ok(inj) => Some(inj),
+        Err(err) => {
+            warn!("input injector unavailable ({err}); remote control input will be ignored");
+            None
+        }
+    };
 
     let (capture_handle, mut capture_rx): (Option<CaptureHandle>, mpsc::UnboundedReceiver<CaptureEvent>) =
-        match start_input_capture() {
-            Ok((handle, rx)) => (Some(handle), rx),
-            Err(err) => {
-                warn!("input capture unavailable ({err}); running in receive-only mode");
-                let (_tx, rx) = mpsc::unbounded_channel();
-                (None, rx)
+        if enable_local_capture {
+            match start_input_capture() {
+                Ok((handle, rx)) => (Some(handle), rx),
+                Err(err) => {
+                    warn!("input capture unavailable ({err}); running in receive-only mode");
+                    let (_tx, rx) = mpsc::unbounded_channel();
+                    (None, rx)
+                }
             }
+        } else {
+            let (_tx, rx) = mpsc::unbounded_channel();
+            (None, rx)
         };
 
     let mut controlling_remote = false;

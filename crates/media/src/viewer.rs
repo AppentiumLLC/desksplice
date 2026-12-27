@@ -1,5 +1,5 @@
 use crate::capture::{DecodedFrame, MediaError};
-use desksplice_protocol::{InputEvent, KeyCode, MouseButton};
+use desksplice_protocol::{DisplayRect, InputEvent, KeyCode, MouseButton};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 use winit::application::ApplicationHandler;
@@ -303,9 +303,11 @@ struct ViewerApp {
     config: ViewerConfig,
     frames: watch::Receiver<Option<Arc<DecodedFrame>>>,
     status: watch::Receiver<String>,
+    remote_display: watch::Receiver<Option<DisplayRect>>,
     input_tx: mpsc::UnboundedSender<InputEvent>,
     gpu: Option<GpuState>,
     remote_size: (u32, u32),
+    cached_display: Option<DisplayRect>,
     modifiers: ModifiersState,
 }
 
@@ -361,6 +363,9 @@ impl ApplicationHandler for ViewerApp {
             let title = self.status.borrow_and_update().clone();
             gpu.window.set_title(&title);
         }
+        if self.remote_display.has_changed().unwrap_or(false) {
+            self.cached_display = *self.remote_display.borrow_and_update();
+        }
         if self.frames.has_changed().unwrap_or(false) {
             let latest = self.frames.borrow_and_update().clone();
             if let Some(frame) = latest {
@@ -389,8 +394,19 @@ impl ApplicationHandler for ViewerApp {
                 if let Some(gpu) = &self.gpu {
                     let size = gpu.window.inner_size();
                     if size.width > 0 && size.height > 0 {
-                        let rx = ((position.x / size.width as f64) * self.remote_size.0 as f64) as i32;
-                        let ry = ((position.y / size.height as f64) * self.remote_size.1 as f64) as i32;
+                        let nx = (position.x / size.width as f64).clamp(0.0, 1.0);
+                        let ny = (position.y / size.height as f64).clamp(0.0, 1.0);
+                        let (rx, ry) = if let Some(rect) = self.cached_display {
+                            (
+                                rect.x + (nx * rect.width as f64) as i32,
+                                rect.y + (ny * rect.height as f64) as i32,
+                            )
+                        } else {
+                            (
+                                (nx * self.remote_size.0 as f64) as i32,
+                                (ny * self.remote_size.1 as f64) as i32,
+                            )
+                        };
                         let _ = self.input_tx.send(InputEvent::MouseMoveAbs { x: rx, y: ry });
                     }
                 }
@@ -509,19 +525,23 @@ pub fn run_viewer(
     config: ViewerConfig,
     frames: watch::Receiver<Option<Arc<DecodedFrame>>>,
     status: watch::Receiver<String>,
+    remote_display: watch::Receiver<Option<DisplayRect>>,
     input_tx: mpsc::UnboundedSender<InputEvent>,
 ) -> Result<(), MediaError> {
     let event_loop = EventLoop::new().map_err(|e| MediaError::Viewer(e.to_string()))?;
     event_loop.set_control_flow(ControlFlow::WaitUntil(
         std::time::Instant::now() + std::time::Duration::from_millis(8),
     ));
+    let cached_display = *remote_display.borrow();
     let mut app = ViewerApp {
         remote_size: config.initial_size,
         config,
         frames,
         status,
+        remote_display,
         input_tx,
         gpu: None,
+        cached_display,
         modifiers: ModifiersState::empty(),
     };
     event_loop
