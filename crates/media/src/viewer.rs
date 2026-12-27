@@ -73,6 +73,13 @@ impl GpuState {
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
         }))
+        .or_else(|| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: true,
+            }))
+        })
         .ok_or_else(|| MediaError::Viewer("no compatible GPU adapter found".into()))?;
 
         let (device, queue) =
@@ -246,8 +253,17 @@ impl GpuState {
     }
 
     fn render(&mut self) {
-        let Ok(output) = self.surface.get_current_texture() else {
-            return;
+        let output = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.device, &self.config);
+                self.window.request_redraw();
+                return;
+            }
+            Err(err) => {
+                tracing::warn!("surface acquire failed: {err}");
+                return;
+            }
         };
         let view = output
             .texture
@@ -286,6 +302,7 @@ impl GpuState {
 struct ViewerApp {
     config: ViewerConfig,
     frames: watch::Receiver<Option<Arc<DecodedFrame>>>,
+    status: watch::Receiver<String>,
     input_tx: mpsc::UnboundedSender<InputEvent>,
     gpu: Option<GpuState>,
     remote_size: (u32, u32),
@@ -307,18 +324,46 @@ impl ApplicationHandler for ViewerApp {
         if self.config.fullscreen {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
-        if let Ok(window) = event_loop.create_window(attrs) {
-            let window = Arc::new(window);
-            if let Ok(gpu) = GpuState::new(window) {
-                self.gpu = Some(gpu);
+        match event_loop.create_window(attrs) {
+            Ok(window) => {
+                let window = Arc::new(window);
+                match GpuState::new(window) {
+                    Ok(mut gpu) => {
+                        let title = self.status.borrow_and_update().clone();
+                        gpu.window.set_title(&title);
+                        let initial = self.frames.borrow_and_update().clone();
+                        if let Some(frame) = initial {
+                            self.remote_size = (frame.width, frame.height);
+                            gpu.upload_frame(&frame);
+                        }
+                        gpu.window.request_redraw();
+                        self.gpu = Some(gpu);
+                    }
+                    Err(err) => {
+                        tracing::error!("viewer GPU init failed: {err}");
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::error!("viewer window creation failed: {err}");
             }
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            std::time::Instant::now() + std::time::Duration::from_millis(8),
+        ));
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+        if self.status.has_changed().unwrap_or(false) {
+            let title = self.status.borrow_and_update().clone();
+            gpu.window.set_title(&title);
+        }
         if self.frames.has_changed().unwrap_or(false) {
             let latest = self.frames.borrow_and_update().clone();
-            if let (Some(frame), Some(gpu)) = (latest, self.gpu.as_mut()) {
+            if let Some(frame) = latest {
                 self.remote_size = (frame.width, frame.height);
                 gpu.upload_frame(&frame);
                 gpu.window.request_redraw();
@@ -332,6 +377,7 @@ impl ApplicationHandler for ViewerApp {
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.resize(size.width, size.height);
+                    gpu.window.request_redraw();
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -462,14 +508,18 @@ fn map_winit_key(key: &Key) -> Option<KeyCode> {
 pub fn run_viewer(
     config: ViewerConfig,
     frames: watch::Receiver<Option<Arc<DecodedFrame>>>,
+    status: watch::Receiver<String>,
     input_tx: mpsc::UnboundedSender<InputEvent>,
 ) -> Result<(), MediaError> {
     let event_loop = EventLoop::new().map_err(|e| MediaError::Viewer(e.to_string()))?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::WaitUntil(
+        std::time::Instant::now() + std::time::Duration::from_millis(8),
+    ));
     let mut app = ViewerApp {
         remote_size: config.initial_size,
         config,
         frames,
+        status,
         input_tx,
         gpu: None,
         modifiers: ModifiersState::empty(),

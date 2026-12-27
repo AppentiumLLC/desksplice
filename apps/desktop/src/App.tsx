@@ -28,6 +28,7 @@ interface LanPeer {
   name: string;
   device_id: string;
   addr: string;
+  fingerprint: string;
 }
 
 interface TrustedPeer {
@@ -153,11 +154,13 @@ export default function App() {
   async function savePeer(e: React.FormEvent) {
     e.preventDefault();
     if (!name.trim() || !addr.trim()) return;
+    const rawAddr = addr.trim();
+    const normalizedAddr = rawAddr.includes(":") ? rawAddr : `${rawAddr}:41820`;
     try {
       await invoke("save_trusted_peer", {
         peer: {
           name: name.trim(),
-          addr: addr.trim(),
+          addr: normalizedAddr,
           fingerprint: fingerprint.trim(),
           edge,
           auto_connect: false,
@@ -167,7 +170,7 @@ export default function App() {
       setName("");
       setAddr("");
       setFingerprint("");
-      logEvent(`Saved ${name.trim()} on ${edge} edge`);
+      logEvent(`Saved ${name.trim()} (${normalizedAddr}) on ${edge} edge`);
       await refresh();
     } catch (err) {
       logEvent(`Save failed: ${err}`);
@@ -180,14 +183,18 @@ export default function App() {
         peer: {
           name: lan.name,
           addr: lan.addr,
-          fingerprint: "",
+          fingerprint: lan.fingerprint || "",
           edge,
           auto_connect: false,
           swap_cmd_ctrl: true,
         },
       });
       setSelectedPeer(lan.name);
-      logEvent(`Added ${lan.name} (${lan.addr}) on ${edge} edge`);
+      logEvent(
+        lan.fingerprint
+          ? `Added ${lan.name} (${lan.addr}) on ${edge} edge with verified fingerprint`
+          : `Added ${lan.name} (${lan.addr}) on ${edge} edge (fingerprint will pin on connect)`,
+      );
       await refresh();
     } catch (err) {
       logEvent(`Add failed: ${err}`);
@@ -309,7 +316,8 @@ export default function App() {
         edge,
       });
       setInviteInput("");
-      logEvent(`Paired ${peer.name} (${peer.addr}) on ${edge} edge with auto-connect`);
+      setSelectedPeer(peer.name);
+      logEvent(`Paired ${peer.name} (${peer.addr}) on ${edge} edge · FP ${peer.fingerprint}`);
       await refresh();
     } catch (err) {
       logEvent(`${err}`);
@@ -451,7 +459,10 @@ export default function App() {
               <div key={lan.device_id} className="peer-row">
                 <div>
                   <strong>{lan.name}</strong>
-                  <div className="meta">{lan.addr}</div>
+                  <div className="meta">
+                    {lan.addr}
+                    {lan.fingerprint ? ` · FP ${lan.fingerprint}` : ""}
+                  </div>
                 </div>
                 <button onClick={() => addFromLan(lan)}>+ Add to {edge}</button>
               </div>
@@ -495,6 +506,7 @@ export default function App() {
                     <div className="meta">
                       {peer.addr} · {peer.edge} edge{" "}
                       {isActive ? (rtt !== undefined ? `· ● ${rtt} ms` : "· ● Live") : ""}
+                      {peer.fingerprint ? ` · FP ${peer.fingerprint}` : " · FP auto-pin"}
                     </div>
                   </div>
                   <div className="peer-actions">

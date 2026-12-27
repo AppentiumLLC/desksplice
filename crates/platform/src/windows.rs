@@ -38,12 +38,19 @@ pub fn start_input_capture() -> Result<(CaptureHandle, mpsc::UnboundedReceiver<C
     let grabbed = Arc::new(AtomicBool::new(false));
     let handle = CaptureHandle::new(grabbed.clone());
 
-    let _ = HOOK_STATE.set(HookState {
-        grabbed,
-        tx,
-        last_x: AtomicI32::new(0),
-        last_y: AtomicI32::new(0),
-    });
+    if HOOK_STATE
+        .set(HookState {
+            grabbed,
+            tx,
+            last_x: AtomicI32::new(0),
+            last_y: AtomicI32::new(0),
+        })
+        .is_err()
+    {
+        return Err(PlatformError::Capture(
+            "input capture already active".into(),
+        ));
+    }
 
     std::thread::Builder::new()
         .name("desksplice-windows-hook".into())

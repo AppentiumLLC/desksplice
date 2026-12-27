@@ -1,5 +1,6 @@
 use desksplice_protocol::ScreenEdge;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -20,18 +21,31 @@ pub struct TrustedPeer {
 }
 
 pub fn encode_invite(name: &str, addr: SocketAddr, fingerprint: &str) -> String {
-    format!("desksplice://{name}@{addr}?fp={fingerprint}")
+    let safe_name: String = name
+        .trim()
+        .chars()
+        .filter(|&c| c != '@' && c != '?' && c != '#' && !c.is_control())
+        .map(|c| if c.is_whitespace() { '-' } else { c })
+        .collect();
+    let safe_name = if safe_name.is_empty() {
+        "DeskSplice-Node"
+    } else {
+        safe_name.as_str()
+    };
+    format!("desksplice://{safe_name}@{addr}?fp={}", fingerprint.trim())
 }
 
 pub fn decode_invite(uri: &str) -> Option<(String, SocketAddr, String)> {
     let rest = uri.trim().strip_prefix("desksplice://")?;
     let (authority, query) = rest.split_once("?fp=")?;
-    let (name, addr_str) = authority.split_once('@')?;
-    let addr: SocketAddr = addr_str.parse().ok()?;
-    if name.is_empty() {
+    let (name, addr_str) = authority.rsplit_once('@')?;
+    let addr: SocketAddr = addr_str.trim().parse().ok()?;
+    let name = name.trim();
+    let fp = query.split('&').next().unwrap_or(query).trim();
+    if name.is_empty() || fp.is_empty() {
         return None;
     }
-    Some((name.to_string(), addr, query.to_string()))
+    Some((name.to_string(), addr, fp.to_string()))
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,11 +91,45 @@ impl AppConfig {
         Ok(())
     }
 
-    pub fn upsert_peer(&mut self, peer: TrustedPeer) {
-        if let Some(existing) = self.peers.iter_mut().find(|p| p.name == peer.name) {
+    pub fn upsert_peer(&mut self, mut peer: TrustedPeer) {
+        peer.name = peer.name.trim().to_string();
+        peer.fingerprint = peer.fingerprint.trim().to_string();
+        if let Some(existing) = self
+            .peers
+            .iter_mut()
+            .find(|p| p.name == peer.name || p.addr == peer.addr)
+        {
+            if peer.fingerprint.is_empty()
+                && existing.addr == peer.addr
+                && !existing.fingerprint.trim().is_empty()
+            {
+                peer.fingerprint = existing.fingerprint.trim().to_string();
+            }
             *existing = peer;
         } else {
             self.peers.push(peer);
+        }
+        let mut seen_names = HashSet::new();
+        let mut seen_addrs = HashSet::new();
+        self.peers
+            .retain(|p| seen_names.insert(p.name.clone()) && seen_addrs.insert(p.addr));
+    }
+
+    pub fn save_observed_fingerprint(addr: SocketAddr, fingerprint: &str) {
+        let fp = fingerprint.trim();
+        if fp.is_empty() {
+            return;
+        }
+        let mut cfg = Self::load();
+        let mut updated = false;
+        for peer in &mut cfg.peers {
+            if peer.addr == addr && peer.fingerprint.trim().is_empty() {
+                peer.fingerprint = fp.to_string();
+                updated = true;
+            }
+        }
+        if updated {
+            let _ = cfg.save();
         }
     }
 
@@ -116,5 +164,43 @@ mod tests {
         let uri = encode_invite("macbook", addr, "AA:BB:CC");
         let parsed = decode_invite(&uri).unwrap();
         assert_eq!(parsed, ("macbook".into(), addr, "AA:BB:CC".into()));
+    }
+
+    #[test]
+    fn upsert_deduplicates_addr_and_preserves_fingerprint() {
+        let addr: SocketAddr = "192.168.1.25:41820".parse().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.upsert_peer(TrustedPeer {
+            name: "mac-lan".into(),
+            addr,
+            fingerprint: "".into(),
+            edge: ScreenEdge::Right,
+            auto_connect: false,
+            swap_cmd_ctrl: true,
+        });
+        cfg.upsert_peer(TrustedPeer {
+            name: "macbook".into(),
+            addr,
+            fingerprint: "AA:BB:CC".into(),
+            edge: ScreenEdge::Right,
+            auto_connect: true,
+            swap_cmd_ctrl: true,
+        });
+        assert_eq!(cfg.peers.len(), 1);
+        assert_eq!(cfg.peers[0].name, "macbook");
+        assert_eq!(cfg.peers[0].fingerprint, "AA:BB:CC");
+
+        // Re-saving without a fingerprint for the same address preserves the pinned fingerprint.
+        cfg.upsert_peer(TrustedPeer {
+            name: "macbook".into(),
+            addr,
+            fingerprint: "".into(),
+            edge: ScreenEdge::Left,
+            auto_connect: true,
+            swap_cmd_ctrl: true,
+        });
+        assert_eq!(cfg.peers.len(), 1);
+        assert_eq!(cfg.peers[0].edge, ScreenEdge::Left);
+        assert_eq!(cfg.peers[0].fingerprint, "AA:BB:CC");
     }
 }

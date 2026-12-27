@@ -101,9 +101,25 @@ enum Command {
 }
 
 fn default_device_name() -> String {
-    std::env::var("HOSTNAME")
+    let raw = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "desksplice-node".into())
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            #[cfg(target_os = "macos")]
+            let out = std::process::Command::new("scutil")
+                .args(["--get", "LocalHostName"])
+                .output()
+                .ok();
+            #[cfg(not(target_os = "macos"))]
+            let out = std::process::Command::new("hostname").output().ok();
+            out.filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().trim_end_matches(".local").to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "desksplice-node".into());
+    raw.trim().to_string()
 }
 
 fn build_local_peer_info(id: DeviceId, name: String) -> PeerInfo {
@@ -113,6 +129,18 @@ fn build_local_peer_info(id: DeviceId, name: String) -> PeerInfo {
         os: OsKind::current(),
         displays: vec![primary_display()],
     }
+}
+
+fn resolve_fingerprint(addr: SocketAddr, explicit: Option<String>) -> Option<String> {
+    explicit
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            AppConfig::load()
+                .find_by_addr(addr)
+                .map(|p| p.fingerprint.trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -138,8 +166,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fingerprint,
             name,
             peer_edge,
-        } => rt.block_on(run_connect(addr, fingerprint, name, peer_edge.into()))?,
-        Command::Windows { addr, fingerprint } => rt.block_on(run_list_windows(addr, fingerprint))?,
+        } => {
+            let fp = resolve_fingerprint(addr, fingerprint);
+            rt.block_on(run_connect(addr, fp, name, peer_edge.into()))?;
+        }
+        Command::Windows { addr, fingerprint } => {
+            let fp = resolve_fingerprint(addr, fingerprint);
+            rt.block_on(run_list_windows(addr, fp))?;
+        }
         Command::View {
             addr,
             fingerprint,
@@ -150,7 +184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             borderless,
             fullscreen,
         } => {
-            let fp = fingerprint.or_else(|| AppConfig::load().find_by_addr(addr).map(|p| p.fingerprint.clone()));
+            let fp = resolve_fingerprint(addr, fingerprint);
             run_view(&rt, addr, fp, window, monitor, fps, quality, borderless, fullscreen)?;
         }
         Command::SendFile {
@@ -158,7 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             path,
             fingerprint,
         } => {
-            let fp = fingerprint.or_else(|| AppConfig::load().find_by_addr(addr).map(|p| p.fingerprint.clone()));
+            let fp = resolve_fingerprint(addr, fingerprint);
             rt.block_on(run_send_file(addr, path, fp))?;
         }
         Command::Trust {
@@ -191,15 +225,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run_discover(name: String, port: u16) -> Result<(), Box<dyn std::error::Error>> {
     let device_id = DeviceId::random();
+    let identity = DeviceIdentity::load_or_generate(&AppConfig::dir(), &name)?;
     let discovery = LanDiscovery::new()?;
-    discovery.advertise(&device_id.to_string(), &name, port)?;
-    info!("advertising {name} ({device_id}) on port {port}; browsing LAN...");
+    discovery.advertise(&device_id.to_string(), &name, port, &identity.fingerprint)?;
+    info!(
+        "advertising {name} ({device_id}, fp={}) on port {port}; browsing LAN...",
+        identity.fingerprint
+    );
 
     let mut peers = discovery.browse()?;
     while let Some(peer) = peers.recv().await {
         info!(
-            "found peer name={} id={} addrs={:?} port={}",
-            peer.name, peer.device_id, peer.addresses, peer.port
+            "found peer name={} id={} fp={} addrs={:?} port={}",
+            peer.name, peer.device_id, peer.fingerprint, peer.addresses, peer.port
         );
     }
     Ok(())
@@ -216,7 +254,7 @@ async fn run_serve(
     let server = QuicServer::bind(addr, &identity)?;
 
     let discovery = LanDiscovery::new()?;
-    discovery.advertise(&device_id.to_string(), &name, port)?;
+    discovery.advertise(&device_id.to_string(), &name, port, &identity.fingerprint)?;
 
     info!("serving {name} on {addr} (peer at {peer_edge:?} edge)");
     info!("device fingerprint: {}", identity.fingerprint);
@@ -245,6 +283,9 @@ async fn run_connect(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let device_id = DeviceId::random();
     let peer_session = QuicClient::connect(addr, fingerprint).await?;
+    if let Some(observed_fp) = peer_session.peer_fingerprint() {
+        AppConfig::save_observed_fingerprint(addr, observed_fp);
+    }
     info!("connected to {addr} (peer at {peer_edge:?} edge; Ctrl+Option/Alt+Esc releases grab)");
     let local_info = build_local_peer_info(device_id, name);
     session::run_peer_session(peer_session, local_info, peer_edge)
@@ -257,6 +298,9 @@ async fn run_list_windows(
     fingerprint: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut session = QuicClient::connect(addr, fingerprint).await?;
+    if let Some(observed_fp) = session.peer_fingerprint() {
+        AppConfig::save_observed_fingerprint(addr, observed_fp);
+    }
     let info = build_local_peer_info(DeviceId::random(), default_device_name());
     session.send_control(&ControlMessage::Hello(info)).await?;
     session.send_control(&ControlMessage::ListWindows).await?;
@@ -291,20 +335,33 @@ fn run_view(
     borderless: bool,
     fullscreen: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let title = match (window_id, monitor_index) {
+        (Some(id), _) => format!("DeskSplice — {addr} (window {id})"),
+        (None, Some(idx)) => format!("DeskSplice — {addr} (monitor {idx})"),
+        (None, None) => format!("DeskSplice — {addr}"),
+    };
     let (frame_tx, frame_rx) = watch::channel::<Option<Arc<DecodedFrame>>>(None);
+    let (status_tx, status_rx) = watch::channel::<String>(format!("{title} · Connecting..."));
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
 
+    let base_title = title.clone();
     rt.spawn(async move {
         let session = match QuicClient::connect(addr, fingerprint).await {
             Ok(s) => s,
             Err(err) => {
                 error!("connect failed: {err}");
+                let _ = status_tx.send(format!("{base_title} · Connect failed: {err}"));
                 return;
             }
         };
+        if let Some(observed_fp) = session.peer_fingerprint() {
+            AppConfig::save_observed_fingerprint(addr, observed_fp);
+        }
         let (mut control, input) = session.split();
         let info = build_local_peer_info(DeviceId::random(), default_device_name());
-        if control.send(&ControlMessage::Hello(info)).await.is_err() {
+        if let Err(err) = control.send(&ControlMessage::Hello(info)).await {
+            error!("failed to send Hello: {err}");
+            let _ = status_tx.send(format!("{base_title} · Handshake failed: {err}"));
             return;
         }
         let req = match window_id {
@@ -319,9 +376,27 @@ fn run_view(
                 quality,
             },
         };
-        if control.send(&req).await.is_err() {
+        if let Err(err) = control.send(&req).await {
+            error!("failed to request video stream: {err}");
+            let _ = status_tx.send(format!("{base_title} · Stream request failed: {err}"));
             return;
         }
+        let _ = status_tx.send(format!("{base_title} · Waiting for video..."));
+
+        // Drain incoming control messages and answer Pings so the control stream stays healthy.
+        tokio::spawn(async move {
+            loop {
+                match control.recv().await {
+                    Ok(ControlMessage::Ping(seq)) => {
+                        if control.send(&ControlMessage::Pong(seq)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
 
         let input_sender = input.clone();
         tokio::spawn(async move {
@@ -332,32 +407,55 @@ fn run_view(
             }
         });
 
-        let Ok(IncomingStream::Video(mut video_rx)) = input.accept_stream().await else {
-            error!("failed to accept video stream");
-            return;
+        let mut video_rx = match input.accept_stream().await {
+            Ok(IncomingStream::Video(rx)) => rx,
+            Ok(_) => {
+                error!("unexpected non-video incoming stream");
+                let _ = status_tx.send(format!("{base_title} · Unexpected stream type"));
+                return;
+            }
+            Err(err) => {
+                error!("failed to accept video stream: {err}");
+                let _ = status_tx.send(format!("{base_title} · Video stream failed: {err}"));
+                return;
+            }
         };
 
         let mut decoder = StreamDecoder::new();
-        while let Ok((header, payload)) = video_rx.recv_frame().await {
-            if let Ok(Some(decoded)) = decoder.decode(header.codec, &payload) {
-                let _ = frame_tx.send(Some(Arc::new(decoded)));
+        let mut received_any = false;
+        loop {
+            match video_rx.recv_frame().await {
+                Ok((header, payload)) => match decoder.decode(header.codec, &payload) {
+                    Ok(Some(decoded)) => {
+                        if !received_any {
+                            received_any = true;
+                            let _ = status_tx.send(base_title.clone());
+                        }
+                        let _ = frame_tx.send(Some(Arc::new(decoded)));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!("frame decode failed: {err}");
+                    }
+                },
+                Err(err) => {
+                    warn!("video stream ended: {err}");
+                    let _ = status_tx.send(format!("{base_title} · Stream ended: {err}"));
+                    break;
+                }
             }
         }
     });
 
-    let title = match (window_id, monitor_index) {
-        (Some(id), _) => format!("DeskSplice — {addr} (window {id})"),
-        (None, Some(idx)) => format!("DeskSplice — {addr} (monitor {idx})"),
-        (None, None) => format!("DeskSplice — {addr}"),
-    };
     run_viewer(
         ViewerConfig {
-            title,
+            title: format!("{title} · Connecting..."),
             borderless,
             fullscreen,
             initial_size: (1280, 720),
         },
         frame_rx,
+        status_rx,
         input_tx,
     )?;
     Ok(())
@@ -369,6 +467,9 @@ async fn run_send_file(
     fingerprint: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let session = QuicClient::connect(addr, fingerprint).await?;
+    if let Some(observed_fp) = session.peer_fingerprint() {
+        AppConfig::save_observed_fingerprint(addr, observed_fp);
+    }
     let (mut control, input) = session.split();
     let info = build_local_peer_info(DeviceId::random(), default_device_name());
     control.send(&ControlMessage::Hello(info)).await?;

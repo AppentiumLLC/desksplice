@@ -6,7 +6,7 @@ use desksplice_protocol::{
 };
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -222,11 +222,16 @@ impl InputChannel {
 pub struct PeerSession {
     control: ControlChannel,
     input: InputChannel,
+    peer_fingerprint: Option<String>,
 }
 
 impl PeerSession {
     pub fn remote_addr(&self) -> SocketAddr {
         self.input.connection.remote_address()
+    }
+
+    pub fn peer_fingerprint(&self) -> Option<&str> {
+        self.peer_fingerprint.as_deref()
     }
 
     pub fn split(self) -> (ControlChannel, InputChannel) {
@@ -291,6 +296,7 @@ impl QuicServer {
         Ok(PeerSession {
             control: ControlChannel { send, recv },
             input: InputChannel { connection },
+            peer_fingerprint: None,
         })
     }
 }
@@ -302,10 +308,11 @@ impl QuicClient {
         addr: SocketAddr,
         expected_fingerprint: Option<String>,
     ) -> Result<PeerSession, NetError> {
+        let verifier = PeerCertVerifier::new(expected_fingerprint);
         let mut tls = rustls::ClientConfig::builder_with_provider(crypto_provider())
             .with_safe_default_protocol_versions()?
             .dangerous()
-            .with_custom_certificate_verifier(PeerCertVerifier::new(expected_fingerprint))
+            .with_custom_certificate_verifier(verifier.clone())
             .with_no_client_auth();
         tls.alpn_protocols = vec![ALPN_DESKSPLICE.to_vec()];
 
@@ -321,17 +328,22 @@ impl QuicClient {
         }
         client_config.transport_config(Arc::new(transport));
 
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let bind_addr = match addr {
+            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        };
         let mut endpoint = Endpoint::client(bind_addr)?;
         endpoint.set_default_client_config(client_config);
 
         let connection = endpoint.connect(addr, "desksplice.local")?.await?;
+        let peer_fingerprint = verifier.observed_fingerprint();
         let (mut send, recv) = connection.open_bi().await?;
         // Flush a 3-byte magic so the peer's accept_bi() completes immediately.
         send.write_all(b"DS1").await?;
         Ok(PeerSession {
             control: ControlChannel { send, recv },
             input: InputChannel { connection },
+            peer_fingerprint,
         })
     }
 }
@@ -359,7 +371,8 @@ mod tests {
             (hello, input)
         });
 
-        let mut client = QuicClient::connect(addr, Some(fingerprint)).await.unwrap();
+        let mut client = QuicClient::connect(addr, Some(fingerprint.clone())).await.unwrap();
+        assert_eq!(client.peer_fingerprint(), Some(fingerprint.as_str()));
         let peer = PeerInfo {
             id: DeviceId::random(),
             name: "client".into(),

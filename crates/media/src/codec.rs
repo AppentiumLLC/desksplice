@@ -168,4 +168,25 @@ mod tests {
         assert_eq!(decoded.height, 64);
         assert_eq!(decoded.rgba.len(), 64 * 64 * 4);
     }
+
+    #[test]
+    fn roundtrips_1080p_h264_frames() {
+        let rgba = [30u8, 90, 180, 255].repeat(1920 * 1080);
+        let mut encoder = H264StreamEncoder::new(1920, 1080, 30, 70).unwrap();
+        let encoded = encoder
+            .encode_rgba(1920, 1080, &rgba, 30, 70)
+            .unwrap()
+            .expect("1080p keyframe should emit bitstream");
+        assert_eq!(encoded.header.width, 1920);
+        assert_eq!(encoded.header.height, 1080);
+
+        let mut decoder = StreamDecoder::new();
+        let decoded = decoder
+            .decode(encoded.header.codec, &encoded.payload)
+            .unwrap()
+            .expect("1080p keyframe should decode");
+        assert_eq!(decoded.width, 1920);
+        assert_eq!(decoded.height, 1080);
+        assert_eq!(decoded.rgba.len(), 1920 * 1080 * 4);
+    }
 }

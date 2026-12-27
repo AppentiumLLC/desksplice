@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use desksplice_media::{
     H264StreamEncoder, capture_monitor_rgba, capture_thumbnail_jpeg, capture_window_rgba,
-    list_monitors, list_windows,
+    codec::downscale_rgba_if_needed, encode_rgba_jpeg, list_monitors, list_windows,
 };
 use desksplice_net::{IncomingStream, InputChannel, PeerSession};
 use desksplice_platform::{
@@ -326,9 +326,12 @@ fn spawn_video_stream(
         };
         let period = Duration::from_millis((1000 / u64::from(fps.clamp(1, 60))).max(16));
         let mut tick = tokio::time::interval(period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut encoder: Option<H264StreamEncoder> = None;
+        let mut h264_disabled = false;
         let mut last_hash: Option<u64> = None;
-        info!("started H.264 video stream (target={target:?}, fps={fps}, quality={quality})");
+        let mut capture_err_count: u32 = 0;
+        info!("started video stream (target={target:?}, fps={fps}, quality={quality})");
 
         loop {
             tick.tick().await;
@@ -338,8 +341,22 @@ fn spawn_video_stream(
             })
             .await;
 
-            let Ok(Ok(frame)) = raw else {
-                continue;
+            let frame = match raw {
+                Ok(Ok(f)) => {
+                    capture_err_count = 0;
+                    f
+                }
+                Ok(Err(err)) => {
+                    capture_err_count = capture_err_count.saturating_add(1);
+                    if capture_err_count == 1 || capture_err_count % 30 == 0 {
+                        warn!("screen capture failed ({target:?}): {err}");
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    warn!("screen capture task panicked: {err}");
+                    continue;
+                }
             };
             let mut hasher = DefaultHasher::new();
             frame.rgba.hash(&mut hasher);
@@ -347,22 +364,42 @@ fn spawn_video_stream(
             if last_hash == Some(hash) {
                 continue;
             }
-            last_hash = Some(hash);
 
-            let enc = match encoder.as_mut() {
-                Some(e) => e,
-                None => match H264StreamEncoder::new(frame.width, frame.height, fps, quality) {
-                    Ok(e) => encoder.insert(e),
+            let encoded = if !h264_disabled {
+                let encode_result = match encoder.as_mut() {
+                    Some(e) => e.encode_rgba(frame.width, frame.height, &frame.rgba, fps, quality),
+                    None => match H264StreamEncoder::new(frame.width, frame.height, fps, quality) {
+                        Ok(e) => encoder
+                            .insert(e)
+                            .encode_rgba(frame.width, frame.height, &frame.rgba, fps, quality),
+                        Err(err) => Err(err),
+                    },
+                };
+                match encode_result {
+                    Ok(Some(enc)) => Some(enc),
+                    Ok(None) => None,
                     Err(err) => {
-                        warn!("H.264 encoder init failed: {err}");
-                        break;
+                        warn!("H.264 encode failed ({err}); falling back to JPEG stream");
+                        h264_disabled = true;
+                        encoder = None;
+                        let (w, h, scaled) =
+                            downscale_rgba_if_needed(frame.width, frame.height, &frame.rgba);
+                        encode_rgba_jpeg(w, h, &scaled, quality).ok()
                     }
-                },
+                }
+            } else {
+                let (w, h, scaled) =
+                    downscale_rgba_if_needed(frame.width, frame.height, &frame.rgba);
+                match encode_rgba_jpeg(w, h, &scaled, quality) {
+                    Ok(enc) => Some(enc),
+                    Err(err) => {
+                        warn!("JPEG fallback encode failed: {err}");
+                        None
+                    }
+                }
             };
 
-            let Ok(Some(encoded)) =
-                enc.encode_rgba(frame.width, frame.height, &frame.rgba, fps, quality)
-            else {
+            let Some(encoded) = encoded else {
                 continue;
             };
 
@@ -370,6 +407,7 @@ fn spawn_video_stream(
                 warn!("video stream stopped: {err}");
                 break;
             }
+            last_hash = Some(hash);
         }
     })
 }

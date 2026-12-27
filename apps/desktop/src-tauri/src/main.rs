@@ -41,6 +41,7 @@ struct LanPeerDto {
     name: String,
     device_id: String,
     addr: String,
+    fingerprint: String,
 }
 
 struct AppState {
@@ -55,9 +56,25 @@ struct AppState {
 }
 
 fn default_device_name() -> String {
-    std::env::var("HOSTNAME")
+    let raw = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "DeskSplice-Node".into())
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            #[cfg(target_os = "macos")]
+            let out = Command::new("scutil")
+                .args(["--get", "LocalHostName"])
+                .output()
+                .ok();
+            #[cfg(not(target_os = "macos"))]
+            let out = Command::new("hostname").output().ok();
+            out.filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().trim_end_matches(".local").to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "DeskSplice-Node".into());
+    raw.trim().to_string()
 }
 
 fn local_peer_info(state: &AppState) -> PeerInfo {
@@ -71,9 +88,14 @@ fn local_peer_info(state: &AppState) -> PeerInfo {
 
 fn resolve_fingerprint(addr: SocketAddr, explicit: Option<String>) -> Option<String> {
     explicit
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| AppConfig::load().find_by_addr(addr).map(|p| p.fingerprint.clone()))
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            AppConfig::load()
+                .find_by_addr(addr)
+                .map(|p| p.fingerprint.trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
 }
 
 fn find_sidecar_in(dir: &Path) -> Option<PathBuf> {
@@ -192,13 +214,17 @@ fn get_peer_thumbnails(state: State<'_, AppState>) -> HashMap<ScreenEdge, String
 }
 
 #[tauri::command]
-fn add_from_invite(uri: String, edge: ScreenEdge) -> Result<TrustedPeer, String> {
-    let (name, addr, fingerprint) =
-        decode_invite(&uri).ok_or_else(|| "invalid invite link (expected desksplice://name@ip:port?fp=...)".to_string())?;
+async fn add_from_invite(
+    state: State<'_, AppState>,
+    uri: String,
+    edge: ScreenEdge,
+) -> Result<TrustedPeer, String> {
+    let (name, addr, fingerprint) = decode_invite(&uri)
+        .ok_or_else(|| "invalid invite link (expected desksplice://name@ip:port?fp=...)".to_string())?;
     let peer = TrustedPeer {
         name,
         addr,
-        fingerprint,
+        fingerprint: fingerprint.clone(),
         edge,
         auto_connect: true,
         swap_cmd_ctrl: true,
@@ -206,6 +232,16 @@ fn add_from_invite(uri: String, edge: ScreenEdge) -> Result<TrustedPeer, String>
     let mut cfg = AppConfig::load();
     cfg.upsert_peer(peer.clone());
     cfg.save().map_err(|e| e.to_string())?;
+
+    // Connect immediately so pairing takes effect without waiting for the auto-connect tick.
+    if let Ok(session) = QuicClient::connect(addr, Some(fingerprint)).await {
+        if let Some(observed_fp) = session.peer_fingerprint() {
+            AppConfig::save_observed_fingerprint(addr, observed_fp);
+        }
+        state
+            .hub
+            .attach(edge, addr.to_string(), session, peer.swap_cmd_ctrl);
+    }
     Ok(peer)
 }
 
@@ -246,7 +282,21 @@ fn list_trusted_peers() -> Vec<TrustedPeer> {
 }
 
 #[tauri::command]
-fn save_trusted_peer(peer: TrustedPeer) -> Result<(), String> {
+fn save_trusted_peer(state: State<'_, AppState>, mut peer: TrustedPeer) -> Result<(), String> {
+    peer.fingerprint = peer.fingerprint.trim().to_string();
+    if peer.fingerprint.is_empty() {
+        let addr_str = peer.addr.to_string();
+        if let Some(lan_fp) = state
+            .lan_peers
+            .lock()
+            .unwrap()
+            .values()
+            .find(|p| p.addr == addr_str && !p.fingerprint.trim().is_empty())
+            .map(|p| p.fingerprint.trim().to_string())
+        {
+            peer.fingerprint = lan_fp;
+        }
+    }
     let mut cfg = AppConfig::load();
     cfg.upsert_peer(peer);
     cfg.save().map_err(|e| e.to_string())
@@ -278,6 +328,9 @@ async fn connect_peer(
     let session = QuicClient::connect(socket, fp)
         .await
         .map_err(|e| format!("connection failed: {e}"))?;
+    if let Some(observed_fp) = session.peer_fingerprint() {
+        AppConfig::save_observed_fingerprint(socket, observed_fp);
+    }
 
     state.hub.attach(edge, addr, session, swap);
     Ok(())
@@ -299,6 +352,9 @@ async fn list_remote_monitors(
     let mut session = QuicClient::connect(socket, fp)
         .await
         .map_err(|e| format!("connection failed: {e}"))?;
+    if let Some(observed_fp) = session.peer_fingerprint() {
+        AppConfig::save_observed_fingerprint(socket, observed_fp);
+    }
 
     session
         .send_control(&ControlMessage::Hello(local_peer_info(&state)))
@@ -328,6 +384,9 @@ async fn list_remote_windows(
     let mut session = QuicClient::connect(socket, fp)
         .await
         .map_err(|e| format!("connection failed: {e}"))?;
+    if let Some(observed_fp) = session.peer_fingerprint() {
+        AppConfig::save_observed_fingerprint(socket, observed_fp);
+    }
 
     session
         .send_control(&ControlMessage::Hello(local_peer_info(&state)))
@@ -359,6 +418,9 @@ async fn send_file_to_peer(
     let session = QuicClient::connect(socket, fp)
         .await
         .map_err(|e| format!("connection failed: {e}"))?;
+    if let Some(observed_fp) = session.peer_fingerprint() {
+        AppConfig::save_observed_fingerprint(socket, observed_fp);
+    }
 
     let (mut control, input) = session.split();
     control
@@ -476,7 +538,7 @@ fn main() {
 
     let discovery = LanDiscovery::new().ok();
     if let Some(disc) = &discovery {
-        let _ = disc.advertise(&device_id.to_string(), &name, DEFAULT_PORT);
+        let _ = disc.advertise(&device_id.to_string(), &name, DEFAULT_PORT, &fingerprint);
         if let Ok(mut rx) = disc.browse() {
             let peers_map = lan_peers.clone();
             let self_id = device_id.to_string();
@@ -488,20 +550,27 @@ fn main() {
                     let ip = peer
                         .addresses
                         .iter()
-                        .find(|a| a.is_ipv4())
+                        .find(|a| a.is_ipv4() && !a.is_loopback())
+                        .or_else(|| peer.addresses.iter().find(|a| a.is_ipv4()))
+                        .or_else(|| peer.addresses.iter().find(|a| !a.is_loopback()))
                         .unwrap_or(&peer.addresses[0]);
+                    let socket_addr = SocketAddr::new(*ip, peer.port);
                     let clean_name = peer
                         .name
                         .split('.')
                         .next()
                         .unwrap_or(&peer.name)
                         .to_string();
+                    if !peer.fingerprint.trim().is_empty() {
+                        AppConfig::save_observed_fingerprint(socket_addr, &peer.fingerprint);
+                    }
                     peers_map.lock().unwrap().insert(
                         peer.device_id.clone(),
                         LanPeerDto {
                             name: clean_name,
                             device_id: peer.device_id,
-                            addr: format!("{ip}:{}", peer.port),
+                            addr: socket_addr.to_string(),
+                            fingerprint: peer.fingerprint,
                         },
                     );
                 }
@@ -553,6 +622,9 @@ fn main() {
                     Some(peer.fingerprint.clone())
                 };
                 if let Ok(session) = QuicClient::connect(peer.addr, fp).await {
+                    if let Some(observed_fp) = session.peer_fingerprint() {
+                        AppConfig::save_observed_fingerprint(peer.addr, observed_fp);
+                    }
                     auto_hub.attach(peer.edge, peer.addr.to_string(), session, peer.swap_cmd_ctrl);
                 }
             }
