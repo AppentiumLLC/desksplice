@@ -111,41 +111,43 @@ pub fn virtual_desktop_bounds() -> DisplayRect {
     }
 }
 
-pub fn apply_shift_and_caps(c: char, shift: bool, caps: bool) -> char {
-    if c.is_ascii_alphabetic() {
-        if shift ^ caps {
-            c.to_ascii_uppercase()
-        } else {
-            c.to_ascii_lowercase()
-        }
-    } else if shift {
-        match c {
-            '1' => '!',
-            '2' => '@',
-            '3' => '#',
-            '4' => '$',
-            '5' => '%',
-            '6' => '^',
-            '7' => '&',
-            '8' => '*',
-            '9' => '(',
-            '0' => ')',
-            '-' => '_',
-            '=' => '+',
-            '[' => '{',
-            ']' => '}',
-            '\\' => '|',
-            ';' => ':',
-            '\'' => '"',
-            ',' => '<',
-            '.' => '>',
-            '/' => '?',
-            '`' => '~',
-            other => other,
-        }
-    } else {
-        c
+pub fn unshifted_base_key(c: char) -> Option<char> {
+    if c.is_ascii_lowercase()
+        || c.is_ascii_digit()
+        || matches!(
+            c,
+            '-' | '=' | '[' | ']' | '\\' | ';' | '\'' | ',' | '.' | '/' | '`'
+        )
+    {
+        return Some(c);
     }
+    if c.is_ascii_uppercase() {
+        return Some(c.to_ascii_lowercase());
+    }
+    Some(match c {
+        '!' => '1',
+        '@' => '2',
+        '#' => '3',
+        '$' => '4',
+        '%' => '5',
+        '^' => '6',
+        '&' => '7',
+        '*' => '8',
+        '(' => '9',
+        ')' => '0',
+        '_' => '-',
+        '+' => '=',
+        '{' => '[',
+        '}' => ']',
+        '|' => '\\',
+        ':' => ';',
+        '"' => '\'',
+        '<' => ',',
+        '>' => '.',
+        '?' => '/',
+        '~' => '`',
+        _ => return None,
+    })
 }
 
 pub fn start_input_capture() -> Result<(CaptureHandle, mpsc::UnboundedReceiver<CaptureEvent>), PlatformError> {
@@ -226,20 +228,12 @@ impl SystemClipboard {
 
 pub struct SystemInputInjector {
     enigo: Enigo,
-    shift_held: bool,
-    ctrl_held: bool,
-    alt_held: bool,
-    meta_held: bool,
 }
 
 impl SystemInputInjector {
     pub fn new() -> Result<Self, PlatformError> {
         Ok(Self {
             enigo: Enigo::new(&Settings::default())?,
-            shift_held: false,
-            ctrl_held: false,
-            alt_held: false,
-            meta_held: false,
         })
     }
 
@@ -273,29 +267,18 @@ impl SystemInputInjector {
                 }
             }
             InputEvent::Key { code, pressed } => {
-                match code {
-                    KeyCode::Shift => self.shift_held = pressed,
-                    KeyCode::Control => self.ctrl_held = pressed,
-                    KeyCode::Alt => self.alt_held = pressed,
-                    KeyCode::Meta => self.meta_held = pressed,
-                    _ => {}
-                }
                 let dir = if pressed {
                     Direction::Press
                 } else {
                     Direction::Release
                 };
                 if let KeyCode::Char(c) = code {
-                    if self.ctrl_held || self.alt_held || self.meta_held {
-                        self.enigo
-                            .key(Key::Unicode(c.to_ascii_lowercase()), dir)?;
+                    // Send the unshifted physical key so enigo uses real VK/CGKeyCode while OS Shift applies natively.
+                    if let Some(base) = unshifted_base_key(c) {
+                        self.enigo.key(Key::Unicode(base), dir)?;
                     } else if pressed {
-                        let ch = if self.shift_held && (c.is_ascii_lowercase() || matches!(c, '0'..='9' | '-' | '=' | '[' | ']' | '\\' | ';' | '\'' | ',' | '.' | '/' | '`')) {
-                            apply_shift_and_caps(c, true, false)
-                        } else {
-                            c
-                        };
-                        self.enigo.key(Key::Unicode(ch), Direction::Click)?;
+                        let mut buf = [0u8; 4];
+                        self.enigo.text(c.encode_utf8(&mut buf))?;
                     }
                     return Ok(());
                 }
@@ -344,4 +327,20 @@ fn map_keycode(code: KeyCode) -> Option<Key> {
         KeyCode::F(12) => Key::F12,
         KeyCode::F(_) => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_shifted_ascii_to_unshifted_physical_base_key() {
+        assert_eq!(unshifted_base_key('A'), Some('a'));
+        assert_eq!(unshifted_base_key('a'), Some('a'));
+        assert_eq!(unshifted_base_key('!'), Some('1'));
+        assert_eq!(unshifted_base_key('@'), Some('2'));
+        assert_eq!(unshifted_base_key('_'), Some('-'));
+        assert_eq!(unshifted_base_key('?'), Some('/'));
+        assert_eq!(unshifted_base_key('é'), None);
+    }
 }

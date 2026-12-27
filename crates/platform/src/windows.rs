@@ -165,9 +165,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 
     let msg = wparam.0 as u32;
     let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-    let shift = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
-    let caps = (unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1) != 0;
-    if let Some(key) = vk_to_protocol(info.vkCode as u16, shift, caps) {
+    if let Some(key) = vk_to_protocol(info.vkCode as u16) {
         if pressed && key == KeyCode::Escape {
             let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
             let alt = unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } < 0;
@@ -182,8 +180,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     LRESULT(1)
 }
 
-fn vk_to_protocol(vk: u16, shift: bool, caps: bool) -> Option<KeyCode> {
-    let key = match VIRTUAL_KEY(vk) {
+fn vk_to_protocol(vk: u16) -> Option<KeyCode> {
+    Some(match VIRTUAL_KEY(vk) {
         VK_RETURN => KeyCode::Enter,
         VK_TAB => KeyCode::Tab,
         VK_SPACE => KeyCode::Space,
@@ -235,9 +233,5 @@ fn vk_to_protocol(vk: u16, shift: bool, caps: bool) -> Option<KeyCode> {
                 return None;
             }
         }
-    };
-    Some(match key {
-        KeyCode::Char(c) => KeyCode::Char(crate::apply_shift_and_caps(c, shift, caps)),
-        other => other,
     })
 }

@@ -464,7 +464,7 @@ fn spawn_video_stream(
                         }
                         Err(err) => {
                             capture_err_count = capture_err_count.saturating_add(1);
-                            if capture_err_count == 1 || capture_err_count % 30 == 0 {
+                            if capture_err_count == 1 || capture_err_count.is_multiple_of(30) {
                                 warn!("screen capture failed ({target:?}): {err}");
                             }
                             std::thread::sleep(period);

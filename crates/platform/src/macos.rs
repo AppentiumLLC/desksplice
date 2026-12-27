@@ -69,7 +69,6 @@ const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1: u32 = 11;
 const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2: u32 = 12;
 const K_CG_EVENT_SOURCE_UNIX_PROCESS_ID: u32 = 41;
 
-const FLAG_CAPS_LOCK: u64 = 1 << 16;
 const FLAG_SHIFT: u64 = 1 << 17;
 const FLAG_CONTROL: u64 = 1 << 18;
 const FLAG_ALT: u64 = 1 << 19;
@@ -283,7 +282,9 @@ extern "C" fn event_tap_callback(
     let is_grabbed = ctx.grabbed.load(Ordering::SeqCst);
 
     if !is_grabbed {
-        if matches!(
+        if event_type == K_CG_EVENT_FLAGS_CHANGED {
+            ctx.last_flags = unsafe { CGEventGetFlags(event) };
+        } else if matches!(
             event_type,
             K_CG_EVENT_MOUSE_MOVED
                 | K_CG_EVENT_LEFT_MOUSE_DRAGGED
@@ -370,7 +371,7 @@ extern "C" fn event_tap_callback(
                 return ptr::null_mut();
             }
 
-            if let Some(code) = macos_keycode_to_protocol(keycode, flags) {
+            if let Some(code) = macos_keycode_to_protocol(keycode) {
                 let _ = ctx.tx.send(CaptureEvent::Input(InputEvent::Key { code, pressed }));
             }
         }
@@ -398,10 +399,8 @@ extern "C" fn event_tap_callback(
     ptr::null_mut()
 }
 
-fn macos_keycode_to_protocol(code: u16, flags: u64) -> Option<KeyCode> {
-    let shift = flags & FLAG_SHIFT != 0;
-    let caps = flags & FLAG_CAPS_LOCK != 0;
-    let key = match code {
+fn macos_keycode_to_protocol(code: u16) -> Option<KeyCode> {
+    Some(match code {
         0 => KeyCode::Char('a'),
         1 => KeyCode::Char('s'),
         2 => KeyCode::Char('d'),
@@ -477,9 +476,5 @@ fn macos_keycode_to_protocol(code: u16, flags: u64) -> Option<KeyCode> {
         125 => KeyCode::Down,
         126 => KeyCode::Up,
         _ => return None,
-    };
-    Some(match key {
-        KeyCode::Char(c) => KeyCode::Char(crate::apply_shift_and_caps(c, shift, caps)),
-        other => other,
     })
 }
