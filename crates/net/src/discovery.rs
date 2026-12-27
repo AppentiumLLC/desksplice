@@ -50,26 +50,29 @@ impl LanDiscovery {
         let receiver = self.daemon.browse(SERVICE_TYPE)?;
         let (tx, rx) = mpsc::channel(32);
 
-        tokio::task::spawn_blocking(move || {
-            while let Ok(event) = receiver.recv() {
-                let ServiceEvent::ServiceResolved(info) = event else {
-                    continue;
-                };
-                let device_id = info
-                    .get_property_val_str("id")
-                    .unwrap_or_default()
-                    .to_string();
-                let peer = DiscoveredPeer {
-                    name: info.get_fullname().to_string(),
-                    device_id,
-                    addresses: info.get_addresses().iter().copied().collect(),
-                    port: info.get_port(),
-                };
-                if tx.blocking_send(peer).is_err() {
-                    break;
+        std::thread::Builder::new()
+            .name("desksplice-mdns".into())
+            .spawn(move || {
+                while let Ok(event) = receiver.recv() {
+                    let ServiceEvent::ServiceResolved(info) = event else {
+                        continue;
+                    };
+                    let device_id = info
+                        .get_property_val_str("id")
+                        .unwrap_or_default()
+                        .to_string();
+                    let peer = DiscoveredPeer {
+                        name: info.get_fullname().to_string(),
+                        device_id,
+                        addresses: info.get_addresses().iter().copied().collect(),
+                        port: info.get_port(),
+                    };
+                    if tx.blocking_send(peer).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+            })
+            .ok();
 
         Ok(rx)
     }
