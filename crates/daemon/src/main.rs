@@ -86,6 +86,8 @@ enum Command {
         borderless: bool,
         #[arg(long)]
         fullscreen: bool,
+        #[arg(long)]
+        reverse_scroll: bool,
     },
     SendFile {
         addr: SocketAddr,
@@ -186,9 +188,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             quality,
             borderless,
             fullscreen,
+            reverse_scroll,
         } => {
+            let saved = AppConfig::load().find_by_addr(addr).cloned();
             let fp = resolve_fingerprint(addr, fingerprint);
-            run_view(&rt, addr, fp, window, monitor, fps, quality, borderless, fullscreen)?;
+            let rev_scroll = reverse_scroll || saved.as_ref().is_some_and(|p| p.reverse_scroll);
+            run_view(
+                &rt,
+                addr,
+                fp,
+                window,
+                monitor,
+                fps,
+                quality,
+                borderless,
+                fullscreen,
+                rev_scroll,
+            )?;
         }
         Command::SendFile {
             addr,
@@ -212,6 +228,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 edge: peer_edge.into(),
                 auto_connect: false,
                 swap_cmd_ctrl: true,
+                reverse_scroll: false,
             });
             cfg.save()?;
             info!("saved trusted peer '{name}' ({addr}) to {}", AppConfig::path().display());
@@ -337,6 +354,7 @@ fn run_view(
     quality: u8,
     borderless: bool,
     fullscreen: bool,
+    reverse_scroll: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let title = match (window_id, monitor_index) {
         (Some(id), _) => format!("DeskSplice — {addr} (window {id})"),
@@ -418,7 +436,7 @@ fn run_view(
         tokio::spawn(async move {
             while let Some(ev) = input_rx.recv().await {
                 let peer_os = remote_os.lock().ok().and_then(|g| *g);
-                let mapped = remap_input_event(ev, local_os, peer_os, true);
+                let mapped = remap_input_event(ev, local_os, peer_os, true, reverse_scroll);
                 if input_sender.send(&mapped).is_err() {
                     break;
                 }

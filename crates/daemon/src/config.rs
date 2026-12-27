@@ -8,6 +8,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_stream_fps() -> u8 {
+    30
+}
+
+fn default_stream_quality() -> u8 {
+    70
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrustedPeer {
     pub name: String,
@@ -18,6 +26,8 @@ pub struct TrustedPeer {
     pub auto_connect: bool,
     #[serde(default = "default_true")]
     pub swap_cmd_ctrl: bool,
+    #[serde(default)]
+    pub reverse_scroll: bool,
 }
 
 pub fn encode_invite(name: &str, addr: SocketAddr, fingerprint: &str) -> String {
@@ -48,9 +58,24 @@ pub fn decode_invite(uri: &str) -> Option<(String, SocketAddr, String)> {
     Some((name.to_string(), addr, fp.to_string()))
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
+    #[serde(default)]
     pub peers: Vec<TrustedPeer>,
+    #[serde(default = "default_stream_fps")]
+    pub stream_fps: u8,
+    #[serde(default = "default_stream_quality")]
+    pub stream_quality: u8,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            peers: Vec::new(),
+            stream_fps: default_stream_fps(),
+            stream_quality: default_stream_quality(),
+        }
+    }
 }
 
 impl AppConfig {
@@ -152,7 +177,10 @@ mod tests {
             edge: ScreenEdge::Right,
             auto_connect: true,
             swap_cmd_ctrl: true,
+            reverse_scroll: true,
         });
+        cfg.stream_fps = 60;
+        cfg.stream_quality = 88;
         let raw = toml::to_string_pretty(&cfg).unwrap();
         let parsed: AppConfig = toml::from_str(&raw).unwrap();
         assert_eq!(cfg, parsed);
@@ -177,6 +205,7 @@ mod tests {
             edge: ScreenEdge::Right,
             auto_connect: false,
             swap_cmd_ctrl: true,
+            reverse_scroll: false,
         });
         cfg.upsert_peer(TrustedPeer {
             name: "macbook".into(),
@@ -185,6 +214,7 @@ mod tests {
             edge: ScreenEdge::Right,
             auto_connect: true,
             swap_cmd_ctrl: true,
+            reverse_scroll: false,
         });
         assert_eq!(cfg.peers.len(), 1);
         assert_eq!(cfg.peers[0].name, "macbook");
@@ -198,6 +228,7 @@ mod tests {
             edge: ScreenEdge::Left,
             auto_connect: true,
             swap_cmd_ctrl: true,
+            reverse_scroll: true,
         });
         assert_eq!(cfg.peers.len(), 1);
         assert_eq!(cfg.peers[0].edge, ScreenEdge::Left);

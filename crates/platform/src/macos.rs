@@ -69,6 +69,7 @@ const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1: u32 = 11;
 const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2: u32 = 12;
 const K_CG_EVENT_SOURCE_UNIX_PROCESS_ID: u32 = 41;
 
+const FLAG_CAPS_LOCK: u64 = 1 << 16;
 const FLAG_SHIFT: u64 = 1 << 17;
 const FLAG_CONTROL: u64 = 1 << 18;
 const FLAG_ALT: u64 = 1 << 19;
@@ -77,6 +78,7 @@ const FLAG_META: u64 = 1 << 20;
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGMainDisplayID() -> u32;
+    fn CGGetActiveDisplayList(max_displays: u32, active_displays: *mut u32, display_count: *mut u32) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
@@ -136,6 +138,35 @@ pub fn primary_display() -> DisplayRect {
         y: rect.origin.y as i32,
         width: rect.size.width.max(1.0) as u32,
         height: rect.size.height.max(1.0) as u32,
+    }
+}
+
+pub fn virtual_desktop_bounds() -> DisplayRect {
+    let mut ids = [0u32; 16];
+    let mut count: u32 = 0;
+    let status = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if status != 0 || count == 0 {
+        return primary_display();
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &id in &ids[..(count as usize).min(ids.len())] {
+        let r = unsafe { CGDisplayBounds(id) };
+        min_x = min_x.min(r.origin.x);
+        min_y = min_y.min(r.origin.y);
+        max_x = max_x.max(r.origin.x + r.size.width);
+        max_y = max_y.max(r.origin.y + r.size.height);
+    }
+    if !min_x.is_finite() || !max_x.is_finite() {
+        return primary_display();
+    }
+    DisplayRect {
+        x: min_x.floor() as i32,
+        y: min_y.floor() as i32,
+        width: (max_x - min_x).max(1.0).ceil() as u32,
+        height: (max_y - min_y).max(1.0).ceil() as u32,
     }
 }
 
@@ -339,7 +370,7 @@ extern "C" fn event_tap_callback(
                 return ptr::null_mut();
             }
 
-            if let Some(code) = macos_keycode_to_protocol(keycode) {
+            if let Some(code) = macos_keycode_to_protocol(keycode, flags) {
                 let _ = ctx.tx.send(CaptureEvent::Input(InputEvent::Key { code, pressed }));
             }
         }
@@ -367,8 +398,10 @@ extern "C" fn event_tap_callback(
     ptr::null_mut()
 }
 
-fn macos_keycode_to_protocol(code: u16) -> Option<KeyCode> {
-    Some(match code {
+fn macos_keycode_to_protocol(code: u16, flags: u64) -> Option<KeyCode> {
+    let shift = flags & FLAG_SHIFT != 0;
+    let caps = flags & FLAG_CAPS_LOCK != 0;
+    let key = match code {
         0 => KeyCode::Char('a'),
         1 => KeyCode::Char('s'),
         2 => KeyCode::Char('d'),
@@ -444,5 +477,9 @@ fn macos_keycode_to_protocol(code: u16) -> Option<KeyCode> {
         125 => KeyCode::Down,
         126 => KeyCode::Up,
         _ => return None,
+    };
+    Some(match key {
+        KeyCode::Char(c) => KeyCode::Char(crate::apply_shift_and_caps(c, shift, caps)),
+        other => other,
     })
 }

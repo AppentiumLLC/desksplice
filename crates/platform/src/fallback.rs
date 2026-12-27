@@ -11,6 +11,10 @@ pub fn primary_display() -> DisplayRect {
     }
 }
 
+pub fn virtual_desktop_bounds() -> DisplayRect {
+    primary_display()
+}
+
 pub fn start_input_capture() -> Result<(CaptureHandle, mpsc::UnboundedReceiver<CaptureEvent>), PlatformError> {
     Err(PlatformError::Capture(
         "input capture not yet implemented on this OS".into(),

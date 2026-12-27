@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 
@@ -7,6 +7,14 @@ type Edge = "Left" | "Right" | "Top" | "Bottom";
 interface PermissionStatus {
   accessibility: boolean;
   screen_recording: boolean;
+}
+
+interface IncomingClient {
+  id: string;
+  name: string;
+  addr: string;
+  os: string;
+  streaming: boolean;
 }
 
 interface LocalStatus {
@@ -19,9 +27,12 @@ interface LocalStatus {
   fingerprint: string;
   invite_uri: string;
   host_running: boolean;
+  stream_fps: number;
+  stream_quality: number;
   permissions: PermissionStatus;
   connected_edges: Partial<Record<Edge, string>>;
   peer_latencies: Partial<Record<Edge, number>>;
+  incoming_clients: IncomingClient[];
 }
 
 interface LanPeer {
@@ -38,6 +49,7 @@ interface TrustedPeer {
   edge: Edge;
   auto_connect: boolean;
   swap_cmd_ctrl: boolean;
+  reverse_scroll: boolean;
 }
 
 interface RemoteMonitor {
@@ -73,6 +85,7 @@ export default function App() {
   const [edge, setEdge] = useState<Edge>("Right");
   const [fps, setFps] = useState(30);
   const [quality, setQuality] = useState(70);
+  const settingsLoadedRef = useRef(false);
   const [statusMsg, setStatusMsg] = useState("");
   const [activity, setActivity] = useState<string[]>([]);
   const [thumbnails, setThumbnails] = useState<Partial<Record<Edge, string>>>({});
@@ -98,6 +111,11 @@ export default function App() {
       setLocal(info);
       setPeers(saved);
       setLanPeers(nearby);
+      if (!settingsLoadedRef.current) {
+        setFps(info.stream_fps || 30);
+        setQuality(info.stream_quality || 70);
+        settingsLoadedRef.current = true;
+      }
       if (Object.keys(info.connected_edges).length > 0) {
         const thumbs = await invoke<Partial<Record<Edge, string>>>("get_peer_thumbnails");
         setThumbnails(thumbs);
@@ -165,6 +183,7 @@ export default function App() {
           edge,
           auto_connect: false,
           swap_cmd_ctrl: true,
+          reverse_scroll: false,
         },
       });
       setName("");
@@ -187,6 +206,7 @@ export default function App() {
           edge,
           auto_connect: false,
           swap_cmd_ctrl: true,
+          reverse_scroll: false,
         },
       });
       setSelectedPeer(lan.name);
@@ -225,6 +245,7 @@ export default function App() {
         edge: peer.edge,
         fingerprint: peer.fingerprint || null,
         swapCmdCtrl: peer.swap_cmd_ctrl,
+        reverseScroll: peer.reverse_scroll ?? false,
       });
       logEvent(`Connected to ${peer.name} — move cursor past ${peer.edge} edge`);
       await refresh();
@@ -256,6 +277,7 @@ export default function App() {
         fps,
         quality,
         fingerprint: peer.fingerprint || null,
+        reverseScroll: peer.reverse_scroll ?? false,
       });
       logEvent(
         fullscreen
@@ -339,8 +361,34 @@ export default function App() {
     await refresh();
   }
 
+  async function toggleReverseScroll(peer: TrustedPeer) {
+    const next = !peer.reverse_scroll;
+    await invoke("save_trusted_peer", {
+      peer: { ...peer, reverse_scroll: next },
+    });
+    logEvent(`${next ? "Enabled" : "Disabled"} Reverse Scroll for ${peer.name}`);
+    await refresh();
+  }
+
+  async function updateStreamSettings(nextFps: number, nextQuality: number) {
+    setFps(nextFps);
+    setQuality(nextQuality);
+    try {
+      await invoke("save_stream_settings", { fps: nextFps, quality: nextQuality });
+    } catch (err) {
+      logEvent(`Could not save stream settings: ${err}`);
+    }
+  }
+
+  async function disconnectIncoming(client: IncomingClient) {
+    await invoke("disconnect_incoming", { id: client.id });
+    logEvent(`Disconnected incoming session from ${client.name}`);
+    await refresh();
+  }
+
   const peerAt = (slotEdge: Edge) => peers.find((p) => p.edge === slotEdge);
   const connectedCount = Object.keys(local?.connected_edges ?? {}).length;
+  const incomingClients = local?.incoming_clients ?? [];
   const needsPerms =
     local && (!local.permissions.accessibility || !local.permissions.screen_recording);
 
@@ -356,6 +404,9 @@ export default function App() {
             {connectedCount > 0 && (
               <span className="pill active">{connectedCount} Linked</span>
             )}
+            {incomingClients.length > 0 && (
+              <span className="pill active">{incomingClients.length} Incoming</span>
+            )}
           </div>
           <div className="meta">
             {local
@@ -364,11 +415,17 @@ export default function App() {
           </div>
         </div>
         <div className="peer-actions">
-          <select value={fps} onChange={(e) => setFps(Number(e.target.value))}>
+          <select
+            value={fps}
+            onChange={(e) => updateStreamSettings(Number(e.target.value), quality)}
+          >
             <option value={30}>30 FPS</option>
             <option value={60}>60 FPS</option>
           </select>
-          <select value={quality} onChange={(e) => setQuality(Number(e.target.value))}>
+          <select
+            value={quality}
+            onChange={(e) => updateStreamSettings(fps, Number(e.target.value))}
+          >
             <option value={55}>Fast</option>
             <option value={70}>Balanced</option>
             <option value={88}>Sharp</option>
@@ -405,6 +462,26 @@ export default function App() {
             )}
           </div>
         </div>
+      )}
+
+      {incomingClients.length > 0 && (
+        <section className="card" style={{ marginBottom: "14px" }}>
+          <h2>Connected to This Computer</h2>
+          {incomingClients.map((client) => (
+            <div key={client.id} className="peer-row">
+              <div>
+                <strong>{client.name}</strong>
+                <div className="meta">
+                  {client.addr} · {client.os} ·{" "}
+                  {client.streaming ? "● Viewing screen & controlling" : "● Connected"}
+                </div>
+              </div>
+              <button className="danger" onClick={() => disconnectIncoming(client)}>
+                Disconnect
+              </button>
+            </div>
+          ))}
+        </section>
       )}
 
       <div className="grid">
@@ -547,6 +624,14 @@ export default function App() {
                         onChange={() => toggleSwapCmdCtrl(peer)}
                       />
                       Cmd↔Ctrl
+                    </label>
+                    <label className="auto-toggle" onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(peer.reverse_scroll)}
+                        onChange={() => toggleReverseScroll(peer)}
+                      />
+                      Rev Scroll
                     </label>
                     <button className="secondary" onClick={() => removePeer(peer.name)}>
                       ×

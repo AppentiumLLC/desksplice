@@ -5,16 +5,33 @@ use desksplice_media::{
 };
 use desksplice_net::{IncomingStream, InputChannel, PeerSession};
 use desksplice_platform::{
-    CaptureEvent, CaptureHandle, SystemClipboard, SystemInputInjector, primary_display,
-    start_input_capture,
+    CaptureEvent, CaptureHandle, SystemClipboard, SystemInputInjector, start_input_capture,
+    virtual_desktop_bounds,
 };
-use desksplice_protocol::{ControlMessage, DisplayRect, InputEvent, PeerInfo, ScreenEdge};
+use desksplice_protocol::{ControlMessage, DisplayRect, InputEvent, OsKind, PeerInfo, ScreenEdge};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 const EDGE_INSET: i32 = 8;
-const CLIPBOARD_POLL_MS: u64 = 300;
+const CLIPBOARD_POLL_MS: u64 = 500;
+
+#[derive(Debug, Clone)]
+pub enum HostSessionEvent {
+    PeerIdentified { name: String, os: OsKind },
+    StreamingChanged(bool),
+}
+
+struct ReleaseGrabOnDrop(Option<CaptureHandle>);
+
+impl Drop for ReleaseGrabOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.set_grabbed(false);
+        }
+    }
+}
 
 pub fn check_edge_cross(
     display: DisplayRect,
@@ -71,7 +88,15 @@ pub async fn run_host_session(
     session: PeerSession,
     local_info: PeerInfo,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    run_session_inner(session, local_info, ScreenEdge::Left, false).await
+    run_session_inner(session, local_info, ScreenEdge::Left, false, None).await
+}
+
+pub async fn run_host_session_with_events(
+    session: PeerSession,
+    local_info: PeerInfo,
+    events_tx: mpsc::UnboundedSender<HostSessionEvent>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_session_inner(session, local_info, ScreenEdge::Left, false, Some(events_tx)).await
 }
 
 pub async fn run_peer_session(
@@ -79,7 +104,7 @@ pub async fn run_peer_session(
     local_info: PeerInfo,
     peer_edge: ScreenEdge,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    run_session_inner(session, local_info, peer_edge, true).await
+    run_session_inner(session, local_info, peer_edge, true, None).await
 }
 
 async fn run_session_inner(
@@ -87,24 +112,18 @@ async fn run_session_inner(
     local_info: PeerInfo,
     peer_edge: ScreenEdge,
     enable_local_capture: bool,
+    events_tx: Option<mpsc::UnboundedSender<HostSessionEvent>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (mut control, input) = session.split();
     control.send(&ControlMessage::Hello(local_info)).await?;
 
-    let local_display = primary_display();
+    let local_display = virtual_desktop_bounds();
     let mut clipboard = SystemClipboard::new().ok();
     let mut last_clipboard = clipboard
         .as_mut()
         .and_then(|cb| cb.get_text().ok())
         .unwrap_or_default();
     let mut last_image_hash: Option<u64> = None;
-    let mut injector = match SystemInputInjector::new() {
-        Ok(inj) => Some(inj),
-        Err(err) => {
-            warn!("input injector unavailable ({err}); remote control input will be ignored");
-            None
-        }
-    };
 
     let (capture_handle, mut capture_rx): (Option<CaptureHandle>, mpsc::UnboundedReceiver<CaptureEvent>) =
         if enable_local_capture {
@@ -120,14 +139,53 @@ async fn run_session_inner(
             let (_tx, rx) = mpsc::unbounded_channel();
             (None, rx)
         };
+    let _release_guard = ReleaseGrabOnDrop(capture_handle.clone());
 
     let mut controlling_remote = false;
-    let mut remote_cursor: Option<(i32, i32, ScreenEdge)> = None;
+    let remote_cursor: Arc<Mutex<Option<(i32, i32, ScreenEdge)>>> = Arc::new(Mutex::new(None));
     let mut stream_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut clip_tick = tokio::time::interval(Duration::from_millis(CLIPBOARD_POLL_MS));
+    let (leave_tx, mut leave_rx) = mpsc::unbounded_channel::<()>();
+
+    // Dedicated input injection task so clipboard polling and control messages never add keyboard/mouse lag.
+    let input_recv_ch = input.clone();
+    let input_remote_cursor = remote_cursor.clone();
+    let input_task = tokio::spawn(async move {
+        let mut injector = match SystemInputInjector::new() {
+            Ok(inj) => Some(inj),
+            Err(err) => {
+                warn!("input injector unavailable ({err}); remote control input will be ignored");
+                None
+            }
+        };
+        while let Ok(ev) = input_recv_ch.recv().await {
+            if let Some(inj) = injector.as_mut()
+                && let Err(err) = inj.inject(ev.clone())
+            {
+                warn!("input injection failed: {err}");
+            }
+            if let InputEvent::MouseMove { dx, dy } = ev {
+                let bounds = virtual_desktop_bounds();
+                let mut guard = input_remote_cursor.lock().unwrap();
+                if let Some((cx, cy, return_edge)) = *guard {
+                    let max_x = bounds.x + bounds.width as i32 - 1;
+                    let max_y = bounds.y + bounds.height as i32 - 1;
+                    let nx = (cx + dx).clamp(bounds.x, max_x);
+                    let ny = (cy + dy).clamp(bounds.y, max_y);
+                    if check_edge_cross(bounds, return_edge, nx, ny, dx, dy).is_some() {
+                        *guard = None;
+                        let _ = leave_tx.send(());
+                        info!("handed control back across {return_edge:?}");
+                    } else {
+                        *guard = Some((nx, ny, return_edge));
+                    }
+                }
+            }
+        }
+    });
 
     let file_input = input.clone();
-    let _file_task = tokio::spawn(async move {
+    let file_task = tokio::spawn(async move {
         let dest = AppConfig::downloads_dir();
         while let Ok(stream) = file_input.accept_stream().await {
             if let IncomingStream::File(mut rx) = stream {
@@ -141,24 +199,34 @@ async fn run_session_inner(
         }
     });
 
-    loop {
+    let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = loop {
         tokio::select! {
+            Some(()) = leave_rx.recv() => {
+                if let Err(err) = control.send(&ControlMessage::LeaveScreen).await {
+                    break Err(Box::new(err));
+                }
+            }
             _ = clip_tick.tick() => {
                 if let Some(cb) = clipboard.as_mut() {
                     if let Ok(text) = cb.get_text()
                         && text != last_clipboard
                     {
                         last_clipboard = text.clone();
-                        control.send(&ControlMessage::ClipboardText(text)).await?;
+                        if let Err(err) = control.send(&ControlMessage::ClipboardText(text)).await {
+                            break Err(Box::new(err));
+                        }
                     } else if let Ok((width, height, png)) = cb.get_image_png()
                         && png.len() < 3_500_000
                     {
                         let hash = hash_bytes(&png);
                         if last_image_hash != Some(hash) {
                             last_image_hash = Some(hash);
-                            control
+                            if let Err(err) = control
                                 .send(&ControlMessage::ClipboardImage { width, height, png })
-                                .await?;
+                                .await
+                            {
+                                break Err(Box::new(err));
+                            }
                         }
                     }
                 }
@@ -166,16 +234,19 @@ async fn run_session_inner(
             Some(cap) = capture_rx.recv() => {
                 match cap {
                     CaptureEvent::CursorMoved { x, y, dx, dy } if !controlling_remote => {
-                        if let Some(pos) = check_edge_cross(local_display, peer_edge, x, y, dx, dy)
+                        let bounds = virtual_desktop_bounds();
+                        if let Some(pos) = check_edge_cross(bounds, peer_edge, x, y, dx, dy)
                             && let Some(handle) = &capture_handle
                         {
                             handle.set_grabbed(true);
                             controlling_remote = true;
                             info!("entered remote screen via {peer_edge:?} (pos={pos:.2})");
-                            control.send(&ControlMessage::EnterScreen {
+                            if let Err(err) = control.send(&ControlMessage::EnterScreen {
                                 edge: peer_edge.opposite(),
                                 normalized_pos: pos,
-                            }).await?;
+                            }).await {
+                                break Err(Box::new(err));
+                            }
                         }
                     }
                     CaptureEvent::Input(ev) if controlling_remote => {
@@ -186,25 +257,38 @@ async fn run_session_inner(
                     CaptureEvent::EmergencyRelease => {
                         controlling_remote = false;
                         info!("emergency release triggered");
-                        control.send(&ControlMessage::LeaveScreen).await?;
+                        if let Err(err) = control.send(&ControlMessage::LeaveScreen).await {
+                            break Err(Box::new(err));
+                        }
                     }
                     _ => {}
                 }
             }
             msg = control.recv() => {
-                match msg? {
+                let msg = match msg {
+                    Ok(m) => m,
+                    Err(err) => break Err(Box::new(err)),
+                };
+                match msg {
                     ControlMessage::Hello(peer) => {
                         info!(
                             "connected to {} ({:?}, displays={:?})",
                             peer.name, peer.os, peer.displays
                         );
+                        if let Some(tx) = &events_tx {
+                            let _ = tx.send(HostSessionEvent::PeerIdentified {
+                                name: peer.name,
+                                os: peer.os,
+                            });
+                        }
                     }
                     ControlMessage::EnterScreen { edge, normalized_pos } => {
-                        let (x, y) = entry_point(local_display, edge, normalized_pos);
-                        if let Some(inj) = injector.as_mut() {
+                        let bounds = virtual_desktop_bounds();
+                        let (x, y) = entry_point(bounds, edge, normalized_pos);
+                        if let Ok(mut inj) = SystemInputInjector::new() {
                             let _ = inj.inject(InputEvent::MouseMoveAbs { x, y });
                         }
-                        remote_cursor = Some((x, y, edge));
+                        *remote_cursor.lock().unwrap() = Some((x, y, edge));
                         info!("remote cursor entered at ({x}, {y}) from {edge:?}");
                     }
                     ControlMessage::LeaveScreen => {
@@ -238,7 +322,9 @@ async fn run_session_inner(
                             .ok()
                             .and_then(Result::ok)
                             .unwrap_or_default();
-                        control.send(&ControlMessage::MonitorList(monitors)).await?;
+                        if let Err(err) = control.send(&ControlMessage::MonitorList(monitors)).await {
+                            break Err(Box::new(err));
+                        }
                     }
                     ControlMessage::ListWindows => {
                         let windows = tokio::task::spawn_blocking(list_windows)
@@ -246,11 +332,16 @@ async fn run_session_inner(
                             .ok()
                             .and_then(Result::ok)
                             .unwrap_or_default();
-                        control.send(&ControlMessage::WindowList(windows)).await?;
+                        if let Err(err) = control.send(&ControlMessage::WindowList(windows)).await {
+                            break Err(Box::new(err));
+                        }
                     }
                     ControlMessage::RequestScreenStream { monitor_index, fps, quality } => {
                         if let Some(prev) = stream_task.take() {
                             prev.abort();
+                        }
+                        if let Some(tx) = &events_tx {
+                            let _ = tx.send(HostSessionEvent::StreamingChanged(true));
                         }
                         stream_task = Some(spawn_video_stream(
                             input.clone(),
@@ -262,6 +353,9 @@ async fn run_session_inner(
                     ControlMessage::RequestWindowStream { window_id, fps, quality } => {
                         if let Some(prev) = stream_task.take() {
                             prev.abort();
+                        }
+                        if let Some(tx) = &events_tx {
+                            let _ = tx.send(HostSessionEvent::StreamingChanged(true));
                         }
                         stream_task = Some(spawn_video_stream(
                             input.clone(),
@@ -276,10 +370,11 @@ async fn run_session_inner(
                             capture_thumbnail_jpeg(width_cap, 55)
                         })
                         .await
-                        {
-                            control
+                            && let Err(err) = control
                                 .send(&ControlMessage::Thumbnail { width, height, jpeg })
-                                .await?;
+                                .await
+                        {
+                            break Err(Box::new(err));
                         }
                     }
                     ControlMessage::Thumbnail { .. } => {}
@@ -287,39 +382,28 @@ async fn run_session_inner(
                         if let Some(prev) = stream_task.take() {
                             prev.abort();
                         }
+                        if let Some(tx) = &events_tx {
+                            let _ = tx.send(HostSessionEvent::StreamingChanged(false));
+                        }
                     }
                     ControlMessage::MonitorList(_) | ControlMessage::WindowList(_) => {}
                     ControlMessage::Ping(seq) => {
-                        control.send(&ControlMessage::Pong(seq)).await?;
+                        if let Err(err) = control.send(&ControlMessage::Pong(seq)).await {
+                            break Err(Box::new(err));
+                        }
                     }
                     ControlMessage::Pong(_) => {}
                 }
             }
-            ev = input.recv() => {
-                let ev = ev?;
-                if let Some(inj) = injector.as_mut()
-                    && let Err(err) = inj.inject(ev.clone())
-                {
-                    warn!("input injection failed: {err}");
-                }
-                if let InputEvent::MouseMove { dx, dy } = ev
-                    && let Some((cx, cy, return_edge)) = remote_cursor
-                {
-                    let max_x = local_display.x + local_display.width as i32 - 1;
-                    let max_y = local_display.y + local_display.height as i32 - 1;
-                    let nx = (cx + dx).clamp(local_display.x, max_x);
-                    let ny = (cy + dy).clamp(local_display.y, max_y);
-                    if check_edge_cross(local_display, return_edge, nx, ny, dx, dy).is_some() {
-                        remote_cursor = None;
-                        control.send(&ControlMessage::LeaveScreen).await?;
-                        info!("handed control back across {return_edge:?}");
-                    } else {
-                        remote_cursor = Some((nx, ny, return_edge));
-                    }
-                }
-            }
         }
+    };
+
+    if let Some(task) = stream_task.take() {
+        task.abort();
     }
+    input_task.abort();
+    file_task.abort();
+    result
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -352,89 +436,107 @@ fn spawn_video_stream(
             }
         };
         let period = Duration::from_millis((1000 / u64::from(fps.clamp(1, 60))).max(16));
-        let mut tick = tokio::time::interval(period);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut encoder: Option<H264StreamEncoder> = None;
-        let mut h264_disabled = false;
-        let mut last_hash: Option<u64> = None;
-        let mut capture_err_count: u32 = 0;
-        info!("started video stream (target={target:?}, fps={fps}, quality={quality})");
+        let (frame_tx, mut frame_rx) = mpsc::channel::<desksplice_media::EncodedFrame>(2);
 
-        loop {
-            tick.tick().await;
-            let raw = tokio::task::spawn_blocking(move || match target {
-                StreamTarget::Window(id) => capture_window_rgba(id),
-                StreamTarget::Monitor(idx) => capture_monitor_rgba(idx),
-            })
-            .await;
+        // Run capture + software H.264 encode on a dedicated OS thread so Tokio async input I/O never stalls.
+        std::thread::Builder::new()
+            .name("desksplice-video-enc".into())
+            .spawn(move || {
+                let mut encoder: Option<H264StreamEncoder> = None;
+                let mut h264_disabled = false;
+                let mut last_hash: Option<u64> = None;
+                let mut capture_err_count: u32 = 0;
+                info!("started video stream (target={target:?}, fps={fps}, quality={quality})");
 
-            let frame = match raw {
-                Ok(Ok(f)) => {
-                    capture_err_count = 0;
-                    f
-                }
-                Ok(Err(err)) => {
-                    capture_err_count = capture_err_count.saturating_add(1);
-                    if capture_err_count == 1 || capture_err_count % 30 == 0 {
-                        warn!("screen capture failed ({target:?}): {err}");
+                loop {
+                    let loop_start = std::time::Instant::now();
+                    if frame_tx.is_closed() {
+                        break;
                     }
-                    continue;
-                }
-                Err(err) => {
-                    warn!("screen capture task panicked: {err}");
-                    continue;
-                }
-            };
-            let mut hasher = DefaultHasher::new();
-            frame.rgba.hash(&mut hasher);
-            let hash = hasher.finish();
-            if last_hash == Some(hash) {
-                continue;
-            }
+                    let raw = match target {
+                        StreamTarget::Window(id) => capture_window_rgba(id),
+                        StreamTarget::Monitor(idx) => capture_monitor_rgba(idx),
+                    };
+                    let frame = match raw {
+                        Ok(f) => {
+                            capture_err_count = 0;
+                            f
+                        }
+                        Err(err) => {
+                            capture_err_count = capture_err_count.saturating_add(1);
+                            if capture_err_count == 1 || capture_err_count % 30 == 0 {
+                                warn!("screen capture failed ({target:?}): {err}");
+                            }
+                            std::thread::sleep(period);
+                            continue;
+                        }
+                    };
 
-            let encoded = if !h264_disabled {
-                let encode_result = match encoder.as_mut() {
-                    Some(e) => e.encode_rgba(frame.width, frame.height, &frame.rgba, fps, quality),
-                    None => match H264StreamEncoder::new(frame.width, frame.height, fps, quality) {
-                        Ok(e) => encoder
-                            .insert(e)
-                            .encode_rgba(frame.width, frame.height, &frame.rgba, fps, quality),
-                        Err(err) => Err(err),
-                    },
-                };
-                match encode_result {
-                    Ok(Some(enc)) => Some(enc),
-                    Ok(None) => None,
-                    Err(err) => {
-                        warn!("H.264 encode failed ({err}); falling back to JPEG stream");
-                        h264_disabled = true;
-                        encoder = None;
+                    let mut hasher = DefaultHasher::new();
+                    frame.rgba.hash(&mut hasher);
+                    let hash = hasher.finish();
+                    if last_hash == Some(hash) {
+                        if let Some(rem) = period.checked_sub(loop_start.elapsed()) {
+                            std::thread::sleep(rem);
+                        }
+                        continue;
+                    }
+
+                    let encoded = if !h264_disabled {
+                        let encode_result = match encoder.as_mut() {
+                            Some(e) => {
+                                e.encode_rgba(frame.width, frame.height, &frame.rgba, fps, quality)
+                            }
+                            None => match H264StreamEncoder::new(frame.width, frame.height, fps, quality) {
+                                Ok(e) => encoder
+                                    .insert(e)
+                                    .encode_rgba(frame.width, frame.height, &frame.rgba, fps, quality),
+                                Err(err) => Err(err),
+                            },
+                        };
+                        match encode_result {
+                            Ok(Some(enc)) => Some(enc),
+                            Ok(None) => None,
+                            Err(err) => {
+                                warn!("H.264 encode failed ({err}); falling back to JPEG stream");
+                                h264_disabled = true;
+                                encoder = None;
+                                let (w, h, scaled) =
+                                    downscale_rgba_if_needed(frame.width, frame.height, &frame.rgba);
+                                encode_rgba_jpeg(w, h, &scaled, quality).ok()
+                            }
+                        }
+                    } else {
                         let (w, h, scaled) =
                             downscale_rgba_if_needed(frame.width, frame.height, &frame.rgba);
-                        encode_rgba_jpeg(w, h, &scaled, quality).ok()
+                        match encode_rgba_jpeg(w, h, &scaled, quality) {
+                            Ok(enc) => Some(enc),
+                            Err(err) => {
+                                warn!("JPEG fallback encode failed: {err}");
+                                None
+                            }
+                        }
+                    };
+
+                    if let Some(encoded) = encoded {
+                        if frame_tx.blocking_send(encoded).is_err() {
+                            break;
+                        }
+                        last_hash = Some(hash);
+                    }
+
+                    if let Some(rem) = period.checked_sub(loop_start.elapsed()) {
+                        std::thread::sleep(rem);
                     }
                 }
-            } else {
-                let (w, h, scaled) =
-                    downscale_rgba_if_needed(frame.width, frame.height, &frame.rgba);
-                match encode_rgba_jpeg(w, h, &scaled, quality) {
-                    Ok(enc) => Some(enc),
-                    Err(err) => {
-                        warn!("JPEG fallback encode failed: {err}");
-                        None
-                    }
-                }
-            };
+            })
+            .ok();
 
-            let Some(encoded) = encoded else {
-                continue;
-            };
-
+        while let Some(encoded) = frame_rx.recv().await {
             if let Err(err) = sender.send_frame(&encoded.header, &encoded.payload).await {
                 warn!("video stream stopped: {err}");
                 break;
             }
-            last_hash = Some(hash);
         }
     })
 }

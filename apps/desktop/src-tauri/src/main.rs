@@ -2,7 +2,7 @@
 
 use desksplice_daemon::config::{AppConfig, TrustedPeer, decode_invite, encode_invite};
 use desksplice_daemon::hub::HubController;
-use desksplice_daemon::session::run_host_session;
+use desksplice_daemon::session::{HostSessionEvent, run_host_session_with_events};
 use desksplice_net::{DeviceIdentity, LanDiscovery, QuicClient, QuicServer, local_lan_ip};
 use desksplice_platform::{PermissionStatus, check_permissions, primary_display};
 use desksplice_protocol::{
@@ -13,12 +13,27 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, State};
 
 const DEFAULT_PORT: u16 = 41820;
+
+#[derive(Clone, Serialize)]
+struct IncomingClientDto {
+    id: String,
+    name: String,
+    addr: String,
+    os: String,
+    streaming: bool,
+}
+
+struct IncomingClientEntry {
+    dto: IncomingClientDto,
+    abort: tauri::async_runtime::JoinHandle<()>,
+}
 
 #[derive(Clone, Serialize)]
 struct LocalStatus {
@@ -31,9 +46,12 @@ struct LocalStatus {
     fingerprint: String,
     invite_uri: String,
     host_running: bool,
+    stream_fps: u8,
+    stream_quality: u8,
     permissions: PermissionStatus,
     connected_edges: HashMap<ScreenEdge, String>,
     peer_latencies: HashMap<ScreenEdge, u64>,
+    incoming_clients: Vec<IncomingClientDto>,
 }
 
 #[derive(Clone, Serialize)]
@@ -51,6 +69,7 @@ struct AppState {
     fingerprint: String,
     host_running: Arc<Mutex<bool>>,
     lan_peers: Arc<Mutex<HashMap<String, LanPeerDto>>>,
+    incoming_clients: Arc<Mutex<HashMap<String, IncomingClientEntry>>>,
     hub: HubController,
     _discovery: Option<LanDiscovery>,
 }
@@ -156,6 +175,7 @@ fn locate_viewer_binary() -> PathBuf {
 #[tauri::command]
 fn get_status(state: State<'_, AppState>) -> LocalStatus {
     let display = primary_display();
+    let cfg = AppConfig::load();
     let ip = local_lan_ip()
         .map(|a| a.to_string())
         .unwrap_or_else(|| "127.0.0.1".into());
@@ -163,6 +183,13 @@ fn get_status(state: State<'_, AppState>) -> LocalStatus {
         .parse()
         .map(|addr| encode_invite(&state.name, SocketAddr::new(addr, state.port), &state.fingerprint))
         .unwrap_or_default();
+    let incoming_clients = state
+        .incoming_clients
+        .lock()
+        .unwrap()
+        .values()
+        .map(|entry| entry.dto.clone())
+        .collect();
     LocalStatus {
         device_id: state.device_id.to_string(),
         name: state.name.clone(),
@@ -173,9 +200,27 @@ fn get_status(state: State<'_, AppState>) -> LocalStatus {
         fingerprint: state.fingerprint.clone(),
         invite_uri,
         host_running: *state.host_running.lock().unwrap(),
+        stream_fps: cfg.stream_fps,
+        stream_quality: cfg.stream_quality,
         permissions: check_permissions(),
         connected_edges: state.hub.connected_peers(),
         peer_latencies: state.hub.peer_latencies(),
+        incoming_clients,
+    }
+}
+
+#[tauri::command]
+fn save_stream_settings(fps: u8, quality: u8) -> Result<(), String> {
+    let mut cfg = AppConfig::load();
+    cfg.stream_fps = fps.clamp(15, 60);
+    cfg.stream_quality = quality.clamp(30, 95);
+    cfg.save().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn disconnect_incoming(state: State<'_, AppState>, id: String) {
+    if let Some(entry) = state.incoming_clients.lock().unwrap().remove(&id) {
+        entry.abort.abort();
     }
 }
 
@@ -228,6 +273,7 @@ async fn add_from_invite(
         edge,
         auto_connect: true,
         swap_cmd_ctrl: true,
+        reverse_scroll: false,
     };
     let mut cfg = AppConfig::load();
     cfg.upsert_peer(peer.clone());
@@ -238,9 +284,13 @@ async fn add_from_invite(
         if let Some(observed_fp) = session.peer_fingerprint() {
             AppConfig::save_observed_fingerprint(addr, observed_fp);
         }
-        state
-            .hub
-            .attach(edge, addr.to_string(), session, peer.swap_cmd_ctrl);
+        state.hub.attach(
+            edge,
+            addr.to_string(),
+            session,
+            peer.swap_cmd_ctrl,
+            peer.reverse_scroll,
+        );
     }
     Ok(peer)
 }
@@ -297,9 +347,14 @@ fn save_trusted_peer(state: State<'_, AppState>, mut peer: TrustedPeer) -> Resul
             peer.fingerprint = lan_fp;
         }
     }
+    let edge = peer.edge;
+    let swap = peer.swap_cmd_ctrl;
+    let reverse_scroll = peer.reverse_scroll;
     let mut cfg = AppConfig::load();
     cfg.upsert_peer(peer);
-    cfg.save().map_err(|e| e.to_string())
+    cfg.save().map_err(|e| e.to_string())?;
+    state.hub.update_peer_options(edge, swap, reverse_scroll);
+    Ok(())
 }
 
 #[tauri::command]
@@ -316,15 +371,13 @@ async fn connect_peer(
     edge: ScreenEdge,
     fingerprint: Option<String>,
     swap_cmd_ctrl: Option<bool>,
+    reverse_scroll: Option<bool>,
 ) -> Result<(), String> {
     let socket: SocketAddr = addr.parse().map_err(|e| format!("invalid address: {e}"))?;
     let fp = resolve_fingerprint(socket, fingerprint);
-    let swap = swap_cmd_ctrl.unwrap_or_else(|| {
-        AppConfig::load()
-            .find_by_addr(socket)
-            .map(|p| p.swap_cmd_ctrl)
-            .unwrap_or(true)
-    });
+    let saved = AppConfig::load().find_by_addr(socket).cloned();
+    let swap = swap_cmd_ctrl.unwrap_or_else(|| saved.as_ref().map(|p| p.swap_cmd_ctrl).unwrap_or(true));
+    let rev_scroll = reverse_scroll.unwrap_or_else(|| saved.as_ref().map(|p| p.reverse_scroll).unwrap_or(false));
     let session = QuicClient::connect(socket, fp)
         .await
         .map_err(|e| format!("connection failed: {e}"))?;
@@ -332,7 +385,7 @@ async fn connect_peer(
         AppConfig::save_observed_fingerprint(socket, observed_fp);
     }
 
-    state.hub.attach(edge, addr, session, swap);
+    state.hub.attach(edge, addr, session, swap, rev_scroll);
     Ok(())
 }
 
@@ -491,6 +544,7 @@ fn open_remote_viewer(
     fps: u8,
     quality: u8,
     fingerprint: Option<String>,
+    reverse_scroll: Option<bool>,
 ) -> Result<(), String> {
     let bin = locate_viewer_binary();
     let mut cmd = Command::new(&bin);
@@ -511,6 +565,9 @@ fn open_remote_viewer(
     if fullscreen {
         cmd.arg("--fullscreen");
     }
+    if reverse_scroll.unwrap_or(false) {
+        cmd.arg("--reverse-scroll");
+    }
     if let Some(fp) = fingerprint.filter(|s| !s.trim().is_empty()) {
         cmd.arg("--fingerprint").arg(fp);
     }
@@ -527,6 +584,8 @@ fn main() {
     let fingerprint = identity.fingerprint.clone();
     let host_running = Arc::new(Mutex::new(false));
     let lan_peers: Arc<Mutex<HashMap<String, LanPeerDto>>> = Arc::new(Mutex::new(HashMap::new()));
+    let incoming_clients: Arc<Mutex<HashMap<String, IncomingClientEntry>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
     let initial_info = PeerInfo {
         id: device_id,
@@ -580,6 +639,8 @@ fn main() {
 
     let host_flag = host_running.clone();
     let host_name = name.clone();
+    let incoming_map = incoming_clients.clone();
+    let next_incoming_id = Arc::new(AtomicU64::new(1));
     tauri::async_runtime::spawn(async move {
         let bind_addr: SocketAddr = ([0, 0, 0, 0], DEFAULT_PORT).into();
         let Ok(server) = QuicServer::bind(bind_addr, &identity) else {
@@ -587,15 +648,54 @@ fn main() {
         };
         *host_flag.lock().unwrap() = true;
         while let Ok(session) = server.accept().await {
+            let remote_addr = session.remote_addr().to_string();
+            let id = format!("in-{}", next_incoming_id.fetch_add(1, Ordering::Relaxed));
             let local_info = PeerInfo {
                 id: device_id,
                 name: host_name.clone(),
                 os: OsKind::current(),
                 displays: vec![primary_display()],
             };
+            let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<HostSessionEvent>();
+            let map_for_events = incoming_map.clone();
+            let id_for_events = id.clone();
             tauri::async_runtime::spawn(async move {
-                let _ = run_host_session(session, local_info).await;
+                while let Some(ev) = ev_rx.recv().await {
+                    let mut guard = map_for_events.lock().unwrap();
+                    if let Some(entry) = guard.get_mut(&id_for_events) {
+                        match ev {
+                            HostSessionEvent::PeerIdentified { name, os } => {
+                                entry.dto.name = name;
+                                entry.dto.os = format!("{os:?}");
+                            }
+                            HostSessionEvent::StreamingChanged(active) => {
+                                entry.dto.streaming = active;
+                            }
+                        }
+                    }
+                }
             });
+
+            let map_for_cleanup = incoming_map.clone();
+            let id_for_cleanup = id.clone();
+            let handle = tauri::async_runtime::spawn(async move {
+                let _ = run_host_session_with_events(session, local_info, ev_tx).await;
+                map_for_cleanup.lock().unwrap().remove(&id_for_cleanup);
+            });
+
+            incoming_map.lock().unwrap().insert(
+                id.clone(),
+                IncomingClientEntry {
+                    dto: IncomingClientDto {
+                        id,
+                        name: remote_addr.clone(),
+                        addr: remote_addr,
+                        os: "Connecting...".into(),
+                        streaming: false,
+                    },
+                    abort: handle,
+                },
+            );
         }
     });
 
@@ -618,7 +718,13 @@ fn main() {
                     if let Some(observed_fp) = session.peer_fingerprint() {
                         AppConfig::save_observed_fingerprint(peer.addr, observed_fp);
                     }
-                    auto_hub.attach(peer.edge, peer.addr.to_string(), session, peer.swap_cmd_ctrl);
+                    auto_hub.attach(
+                        peer.edge,
+                        peer.addr.to_string(),
+                        session,
+                        peer.swap_cmd_ctrl,
+                        peer.reverse_scroll,
+                    );
                 }
             }
         }
@@ -631,6 +737,7 @@ fn main() {
         fingerprint,
         host_running,
         lan_peers,
+        incoming_clients,
         hub,
         _discovery: discovery,
     };
@@ -667,6 +774,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            save_stream_settings,
+            disconnect_incoming,
             get_peer_thumbnails,
             add_from_invite,
             open_permission_settings,

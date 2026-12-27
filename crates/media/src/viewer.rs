@@ -309,6 +309,8 @@ struct ViewerApp {
     remote_size: (u32, u32),
     cached_display: Option<DisplayRect>,
     modifiers: ModifiersState,
+    last_cursor: Option<(i32, i32)>,
+    last_cursor_sent: std::time::Instant,
 }
 
 impl ApplicationHandler for ViewerApp {
@@ -407,7 +409,12 @@ impl ApplicationHandler for ViewerApp {
                                 (ny * self.remote_size.1 as f64) as i32,
                             )
                         };
-                        let _ = self.input_tx.send(InputEvent::MouseMoveAbs { x: rx, y: ry });
+                        let changed = self.last_cursor != Some((rx, ry));
+                        self.last_cursor = Some((rx, ry));
+                        if changed && self.last_cursor_sent.elapsed() >= std::time::Duration::from_millis(8) {
+                            self.last_cursor_sent = std::time::Instant::now();
+                            let _ = self.input_tx.send(InputEvent::MouseMoveAbs { x: rx, y: ry });
+                        }
                     }
                 }
             }
@@ -424,6 +431,10 @@ impl ApplicationHandler for ViewerApp {
                 {
                     let _ = gpu.window.drag_window();
                     return;
+                }
+                if let Some((rx, ry)) = self.last_cursor {
+                    self.last_cursor_sent = std::time::Instant::now();
+                    let _ = self.input_tx.send(InputEvent::MouseMoveAbs { x: rx, y: ry });
                 }
                 let btn = match button {
                     WinitMouseButton::Left => Some(MouseButton::Left),
@@ -468,7 +479,15 @@ impl ApplicationHandler for ViewerApp {
                         return;
                     }
                 }
-                if let Some(code) = map_winit_key(&event.logical_key) {
+                let code = map_winit_key(&event.logical_key).or_else(|| {
+                    event
+                        .text
+                        .as_deref()
+                        .and_then(|s| s.chars().next())
+                        .filter(|c| !c.is_control())
+                        .map(KeyCode::Char)
+                });
+                if let Some(code) = code {
                     let _ = self.input_tx.send(InputEvent::Key {
                         code,
                         pressed: event.state == ElementState::Pressed,
@@ -543,6 +562,8 @@ pub fn run_viewer(
         gpu: None,
         cached_display,
         modifiers: ModifiersState::empty(),
+        last_cursor: None,
+        last_cursor_sent: std::time::Instant::now() - std::time::Duration::from_secs(1),
     };
     event_loop
         .run_app(&mut app)

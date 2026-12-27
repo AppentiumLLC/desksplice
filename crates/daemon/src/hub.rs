@@ -1,7 +1,7 @@
 use crate::session::{check_edge_cross, entry_point};
 use desksplice_net::{InputChannel, PeerSession};
 use desksplice_platform::{
-    CaptureEvent, CaptureHandle, SystemClipboard, primary_display, start_input_capture,
+    CaptureEvent, CaptureHandle, SystemClipboard, start_input_capture, virtual_desktop_bounds,
 };
 use desksplice_protocol::{ControlMessage, InputEvent, KeyCode, OsKind, PeerInfo, ScreenEdge};
 use std::collections::HashMap;
@@ -19,6 +19,7 @@ struct AttachedPeer {
     addr: String,
     remote_os: Option<OsKind>,
     swap_cmd_ctrl: bool,
+    reverse_scroll: bool,
     control_tx: mpsc::UnboundedSender<ControlMessage>,
     input: InputChannel,
     reader_task: tokio::task::JoinHandle<()>,
@@ -30,6 +31,12 @@ enum HubCommand {
         addr: String,
         session: PeerSession,
         swap_cmd_ctrl: bool,
+        reverse_scroll: bool,
+    },
+    UpdateOptions {
+        edge: ScreenEdge,
+        swap_cmd_ctrl: bool,
+        reverse_scroll: bool,
     },
     Detach {
         edge: ScreenEdge,
@@ -80,12 +87,27 @@ impl HubController {
         addr: String,
         session: PeerSession,
         swap_cmd_ctrl: bool,
+        reverse_scroll: bool,
     ) {
         let _ = self.cmd_tx.send(HubCommand::Attach {
             edge,
             addr,
             session,
             swap_cmd_ctrl,
+            reverse_scroll,
+        });
+    }
+
+    pub fn update_peer_options(
+        &self,
+        edge: ScreenEdge,
+        swap_cmd_ctrl: bool,
+        reverse_scroll: bool,
+    ) {
+        let _ = self.cmd_tx.send(HubCommand::UpdateOptions {
+            edge,
+            swap_cmd_ctrl,
+            reverse_scroll,
         });
     }
 
@@ -114,7 +136,7 @@ async fn run_hub_loop(
     latencies_snapshot: Arc<Mutex<HashMap<ScreenEdge, u64>>>,
     thumbnails_snapshot: Arc<Mutex<HashMap<ScreenEdge, Vec<u8>>>>,
 ) {
-    let local_display = primary_display();
+    let local_display = virtual_desktop_bounds();
     let mut clipboard = SystemClipboard::new().ok();
     let mut last_clipboard = clipboard
         .as_mut()
@@ -185,8 +207,9 @@ async fn run_hub_loop(
             Some(cap) = capture_rx.recv() => {
                 match cap {
                     CaptureEvent::CursorMoved { x, y, dx, dy } if active_edge.is_none() => {
+                        let bounds = virtual_desktop_bounds();
                         for (&edge, peer) in &peers {
-                            if let Some(pos) = check_edge_cross(local_display, edge, x, y, dx, dy)
+                            if let Some(pos) = check_edge_cross(bounds, edge, x, y, dx, dy)
                                 && let Some(handle) = &capture_handle
                             {
                                 handle.set_grabbed(true);
@@ -209,6 +232,7 @@ async fn run_hub_loop(
                                 local_info.os,
                                 peer.remote_os,
                                 peer.swap_cmd_ctrl,
+                                peer.reverse_scroll,
                             );
                             let _ = peer.input.send(&mapped);
                         }
@@ -225,7 +249,13 @@ async fn run_hub_loop(
             }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
-                    HubCommand::Attach { edge, addr, session, swap_cmd_ctrl } => {
+                    HubCommand::Attach {
+                        edge,
+                        addr,
+                        session,
+                        swap_cmd_ctrl,
+                        reverse_scroll,
+                    } => {
                         if let Some(old) = peers.remove(&edge) {
                             old.reader_task.abort();
                         }
@@ -259,11 +289,22 @@ async fn run_hub_loop(
                             addr: addr.clone(),
                             remote_os: None,
                             swap_cmd_ctrl,
+                            reverse_scroll,
                             control_tx: peer_tx,
                             input,
                             reader_task,
                         });
                         connected_snapshot.lock().unwrap().insert(edge, addr);
+                    }
+                    HubCommand::UpdateOptions {
+                        edge,
+                        swap_cmd_ctrl,
+                        reverse_scroll,
+                    } => {
+                        if let Some(peer) = peers.get_mut(&edge) {
+                            peer.swap_cmd_ctrl = swap_cmd_ctrl;
+                            peer.reverse_scroll = reverse_scroll;
+                        }
                     }
                     HubCommand::Detach { edge } | HubCommand::PeerDisconnected { edge } => {
                         if let Some(old) = peers.remove(&edge) {
@@ -350,7 +391,16 @@ pub fn remap_input_event(
     local_os: OsKind,
     remote_os: Option<OsKind>,
     swap_cmd_ctrl: bool,
+    reverse_scroll: bool,
 ) -> InputEvent {
+    let ev = if reverse_scroll {
+        match ev {
+            InputEvent::MouseScroll { dx, dy } => InputEvent::MouseScroll { dx: -dx, dy: -dy },
+            other => other,
+        }
+    } else {
+        ev
+    };
     if !swap_cmd_ctrl {
         return ev;
     }
@@ -402,14 +452,17 @@ mod tests {
         let meta = InputEvent::Key { code: KeyCode::Meta, pressed: true };
         let ctrl = InputEvent::Key { code: KeyCode::Control, pressed: false };
         let char_c = InputEvent::Key { code: KeyCode::Char('c'), pressed: true };
+        let scroll = InputEvent::MouseScroll { dx: 1, dy: -3 };
 
-        assert_eq!(remap_input_event(meta.clone(), OsKind::MacOs, Some(OsKind::Windows), true), InputEvent::Key { code: KeyCode::Control, pressed: true });
-        assert_eq!(remap_input_event(ctrl.clone(), OsKind::Windows, Some(OsKind::MacOs), true), InputEvent::Key { code: KeyCode::Meta, pressed: false });
-        assert_eq!(remap_input_event(meta.clone(), OsKind::MacOs, Some(OsKind::Linux), true), InputEvent::Key { code: KeyCode::Control, pressed: true });
-        assert_eq!(remap_input_event(meta.clone(), OsKind::MacOs, Some(OsKind::MacOs), true), meta);
-        assert_eq!(remap_input_event(ctrl.clone(), OsKind::Windows, Some(OsKind::Linux), true), ctrl);
-        assert_eq!(remap_input_event(meta.clone(), OsKind::MacOs, Some(OsKind::Windows), false), meta);
-        assert_eq!(remap_input_event(meta.clone(), OsKind::MacOs, None, true), meta);
-        assert_eq!(remap_input_event(char_c.clone(), OsKind::MacOs, Some(OsKind::Windows), true), char_c);
+        assert_eq!(remap_input_event(meta.clone(), OsKind::MacOs, Some(OsKind::Windows), true, false), InputEvent::Key { code: KeyCode::Control, pressed: true });
+        assert_eq!(remap_input_event(ctrl.clone(), OsKind::Windows, Some(OsKind::MacOs), true, false), InputEvent::Key { code: KeyCode::Meta, pressed: false });
+        assert_eq!(remap_input_event(meta.clone(), OsKind::MacOs, Some(OsKind::Linux), true, false), InputEvent::Key { code: KeyCode::Control, pressed: true });
+        assert_eq!(remap_input_event(meta.clone(), OsKind::MacOs, Some(OsKind::MacOs), true, false), meta);
+        assert_eq!(remap_input_event(ctrl.clone(), OsKind::Windows, Some(OsKind::Linux), true, false), ctrl);
+        assert_eq!(remap_input_event(meta.clone(), OsKind::MacOs, Some(OsKind::Windows), false, false), meta);
+        assert_eq!(remap_input_event(meta.clone(), OsKind::MacOs, None, true, false), meta);
+        assert_eq!(remap_input_event(char_c.clone(), OsKind::MacOs, Some(OsKind::Windows), true, false), char_c);
+        assert_eq!(remap_input_event(scroll.clone(), OsKind::MacOs, Some(OsKind::Windows), true, true), InputEvent::MouseScroll { dx: -1, dy: 3 });
+        assert_eq!(remap_input_event(scroll.clone(), OsKind::MacOs, Some(OsKind::Windows), true, false), scroll);
     }
 }

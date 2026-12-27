@@ -5,7 +5,8 @@ use openh264::encoder::{Encoder, EncoderConfig};
 use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_STREAM_WIDTH: u32 = 1920;
+const MAX_STREAM_WIDTH_STANDARD: u32 = 1920;
+const MAX_STREAM_WIDTH_SHARP: u32 = 2560;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -15,9 +16,18 @@ fn now_ms() -> u64 {
 }
 
 pub fn downscale_rgba_if_needed(width: u32, height: u32, rgba: &[u8]) -> (u32, u32, Vec<u8>) {
-    // H.264 YUV420 requires even width and height; also cap Retina/5K displays to 1080p-class width.
-    let scale = if width > MAX_STREAM_WIDTH {
-        MAX_STREAM_WIDTH as f32 / width as f32
+    downscale_rgba_for_max_width(width, height, rgba, MAX_STREAM_WIDTH_STANDARD)
+}
+
+pub fn downscale_rgba_for_max_width(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    max_width: u32,
+) -> (u32, u32, Vec<u8>) {
+    // H.264 YUV420 requires even width and height; cap width cleanly with bilinear filtering for crisp text.
+    let scale = if width > max_width {
+        max_width as f32 / width as f32
     } else {
         1.0
     };
@@ -29,13 +39,44 @@ pub fn downscale_rgba_if_needed(width: u32, height: u32, rgba: &[u8]) -> (u32, u
     }
 
     let mut out = vec![0u8; (target_w * target_h * 4) as usize];
+    let x_ratio = (width - 1) as f32 / (target_w - 1).max(1) as f32;
+    let y_ratio = (height - 1) as f32 / (target_h - 1).max(1) as f32;
+    let w_usize = width as usize;
+
     for y in 0..target_h {
-        let src_y = ((y as u64 * height as u64) / target_h as u64) as u32;
+        let fy = y as f32 * y_ratio;
+        let y0 = fy as usize;
+        let y1 = (y0 + 1).min(height as usize - 1);
+        let wy = fy - y0 as f32;
+        let row0 = y0 * w_usize;
+        let row1 = y1 * w_usize;
+        let dst_row = (y * target_w) as usize;
+
         for x in 0..target_w {
-            let src_x = ((x as u64 * width as u64) / target_w as u64) as u32;
-            let src_idx = ((src_y * width + src_x) * 4) as usize;
-            let dst_idx = ((y * target_w + x) * 4) as usize;
-            out[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
+            let fx = x as f32 * x_ratio;
+            let x0 = fx as usize;
+            let x1 = (x0 + 1).min(w_usize - 1);
+            let wx = fx - x0 as f32;
+
+            let i00 = (row0 + x0) * 4;
+            let i10 = (row0 + x1) * 4;
+            let i01 = (row1 + x0) * 4;
+            let i11 = (row1 + x1) * 4;
+            let dst = (dst_row + x as usize) * 4;
+
+            let w00 = (1.0 - wx) * (1.0 - wy);
+            let w10 = wx * (1.0 - wy);
+            let w01 = (1.0 - wx) * wy;
+            let w11 = wx * wy;
+
+            for c in 0..3 {
+                let v = rgba[i00 + c] as f32 * w00
+                    + rgba[i10 + c] as f32 * w10
+                    + rgba[i01 + c] as f32 * w01
+                    + rgba[i11 + c] as f32 * w11;
+                out[dst + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+            out[dst + 3] = 255;
         }
     }
     (target_w, target_h, out)
@@ -50,9 +91,9 @@ pub struct H264StreamEncoder {
 impl H264StreamEncoder {
     pub fn new(width: u32, height: u32, fps: u8, quality: u8) -> Result<Self, MediaError> {
         let bps = match quality {
-            0..=60 => 4_000_000,
-            61..=80 => 8_000_000,
-            _ => 14_000_000,
+            0..=60 => 6_000_000,
+            61..=80 => 12_000_000,
+            _ => 24_000_000,
         };
         let cfg = EncoderConfig::new()
             .set_bitrate_bps(bps)
@@ -75,7 +116,12 @@ impl H264StreamEncoder {
         fps: u8,
         quality: u8,
     ) -> Result<Option<EncodedFrame>, MediaError> {
-        let (w, h, scaled) = downscale_rgba_if_needed(width, height, rgba);
+        let max_w = if quality > 80 {
+            MAX_STREAM_WIDTH_SHARP
+        } else {
+            MAX_STREAM_WIDTH_STANDARD
+        };
+        let (w, h, scaled) = downscale_rgba_for_max_width(width, height, rgba, max_w);
         if w != self.width || h != self.height {
             *self = Self::new(w, h, fps, quality)?;
         }
