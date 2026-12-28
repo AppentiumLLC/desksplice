@@ -1,8 +1,8 @@
 use crate::identity::{DeviceIdentity, PeerCertVerifier};
 use bytes::Bytes;
 use desksplice_protocol::{
-    ControlMessage, FileMeta, InputEvent, ProtocolError, VideoFrameHeader, decode_datagram,
-    encode_datagram, encode_frame,
+    ControlMessage, FileMeta, InputEvent, ProtocolError, StorageEvent, StorageRequest,
+    StorageResponse, VideoFrameHeader, decode_datagram, encode_datagram, encode_frame,
 };
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig};
@@ -16,6 +16,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const ALPN_DESKSPLICE: &[u8] = b"desksplice/1";
 const STREAM_TAG_VIDEO: u8 = 1;
 const STREAM_TAG_FILE: u8 = 2;
+const STREAM_TAG_STORAGE_RPC: u8 = 3;
+const STREAM_TAG_STORAGE_EVENTS: u8 = 4;
 const FILE_CHUNK_BYTES: usize = 64 * 1024;
 
 #[allow(deprecated)]
@@ -117,6 +119,67 @@ impl VideoReceiver {
 pub enum IncomingStream {
     Video(VideoReceiver),
     File(FileReceiver),
+    StorageEvents(StorageEventsReceiver),
+}
+
+pub enum IncomingBiStream {
+    StorageRpc(StorageRpcServer),
+}
+
+pub struct StorageRpcServer {
+    send: SendStream,
+    recv: RecvStream,
+}
+
+impl StorageRpcServer {
+    pub async fn recv_request(&mut self) -> Result<StorageRequest, NetError> {
+        let mut len_buf = [0u8; 4];
+        self.recv.read_exact(&mut len_buf).await?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len > desksplice_protocol::codec::MAX_FRAME_BYTES {
+            return Err(NetError::Protocol(ProtocolError::FrameTooLarge(len)));
+        }
+        let mut payload = vec![0u8; len];
+        self.recv.read_exact(&mut payload).await?;
+        Ok(decode_datagram(&payload)?)
+    }
+
+    pub async fn send_response(&mut self, resp: &StorageResponse) -> Result<(), NetError> {
+        let frame = encode_frame(resp)?;
+        self.send.write_all(&frame).await?;
+        let _ = self.send.finish();
+        Ok(())
+    }
+}
+
+pub struct StorageEventsSender {
+    send: SendStream,
+}
+
+impl StorageEventsSender {
+    pub async fn send_event(&mut self, event: &StorageEvent) -> Result<(), NetError> {
+        let frame = encode_frame(event)?;
+        self.send.write_all(&frame).await?;
+        Ok(())
+    }
+}
+
+pub struct StorageEventsReceiver {
+    recv: RecvStream,
+}
+
+impl StorageEventsReceiver {
+    pub async fn recv_event(&mut self) -> Result<StorageEvent, NetError> {
+        let mut len_buf = [0u8; 4];
+        self.recv.read_exact(&mut len_buf).await?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len > desksplice_protocol::codec::MAX_FRAME_BYTES {
+            return Err(NetError::Protocol(ProtocolError::FrameTooLarge(len)));
+        }
+        let mut payload = vec![0u8; len];
+        self.recv.read_exact(&mut payload).await?;
+        Ok(decode_datagram(&payload)?)
+    }
 }
 
 pub struct FileReceiver {
@@ -207,6 +270,40 @@ impl InputChannel {
         Ok(meta)
     }
 
+    pub async fn open_storage_events_sender(&self) -> Result<StorageEventsSender, NetError> {
+        let mut send = self.connection.open_uni().await?;
+        send.write_all(&[STREAM_TAG_STORAGE_EVENTS]).await?;
+        Ok(StorageEventsSender { send })
+    }
+
+    pub async fn storage_rpc(&self, req: &StorageRequest) -> Result<StorageResponse, NetError> {
+        let (mut send, mut recv) = self.connection.open_bi().await?;
+        send.write_all(&[STREAM_TAG_STORAGE_RPC]).await?;
+        let frame = encode_frame(req)?;
+        send.write_all(&frame).await?;
+        let _ = send.finish();
+
+        let mut len_buf = [0u8; 4];
+        recv.read_exact(&mut len_buf).await?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len > desksplice_protocol::codec::MAX_FRAME_BYTES {
+            return Err(NetError::Protocol(ProtocolError::FrameTooLarge(len)));
+        }
+        let mut payload = vec![0u8; len];
+        recv.read_exact(&mut payload).await?;
+        Ok(decode_datagram(&payload)?)
+    }
+
+    pub async fn accept_bi_stream(&self) -> Result<IncomingBiStream, NetError> {
+        let (send, mut recv) = self.connection.accept_bi().await?;
+        let mut tag = [0u8; 1];
+        recv.read_exact(&mut tag).await?;
+        match tag[0] {
+            STREAM_TAG_STORAGE_RPC => Ok(IncomingBiStream::StorageRpc(StorageRpcServer { send, recv })),
+            other => Err(NetError::UnknownStream(other)),
+        }
+    }
+
     pub async fn accept_stream(&self) -> Result<IncomingStream, NetError> {
         let mut recv = self.connection.accept_uni().await?;
         let mut tag = [0u8; 1];
@@ -214,6 +311,7 @@ impl InputChannel {
         match tag[0] {
             STREAM_TAG_VIDEO => Ok(IncomingStream::Video(VideoReceiver { recv })),
             STREAM_TAG_FILE => Ok(IncomingStream::File(FileReceiver { recv })),
+            STREAM_TAG_STORAGE_EVENTS => Ok(IncomingStream::StorageEvents(StorageEventsReceiver { recv })),
             other => Err(NetError::UnknownStream(other)),
         }
     }
@@ -273,6 +371,8 @@ impl QuicServer {
 
         let mut transport = TransportConfig::default();
         transport.datagram_receive_buffer_size(Some(65536));
+        transport.max_concurrent_bidi_streams(256u32.into());
+        transport.max_concurrent_uni_streams(256u32.into());
         transport.keep_alive_interval(Some(Duration::from_secs(5)));
         if let Ok(timeout) = Duration::from_secs(20).try_into() {
             transport.max_idle_timeout(Some(timeout));
@@ -322,6 +422,8 @@ impl QuicClient {
 
         let mut transport = TransportConfig::default();
         transport.datagram_receive_buffer_size(Some(65536));
+        transport.max_concurrent_bidi_streams(256u32.into());
+        transport.max_concurrent_uni_streams(256u32.into());
         transport.keep_alive_interval(Some(Duration::from_secs(5)));
         if let Ok(timeout) = Duration::from_secs(20).try_into() {
             transport.max_idle_timeout(Some(timeout));

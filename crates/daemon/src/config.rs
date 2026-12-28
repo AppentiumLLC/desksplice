@@ -1,4 +1,5 @@
 use desksplice_protocol::ScreenEdge;
+use desksplice_storage::ShareConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -68,6 +69,12 @@ pub struct AppConfig {
     pub stream_fps: u8,
     #[serde(default = "default_stream_quality")]
     pub stream_quality: u8,
+    #[serde(default)]
+    pub shares: Vec<ShareConfig>,
+    #[serde(default = "default_true")]
+    pub storage_mount_enabled: bool,
+    #[serde(default)]
+    pub storage_mount_point: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -76,6 +83,9 @@ impl Default for AppConfig {
             peers: Vec::new(),
             stream_fps: default_stream_fps(),
             stream_quality: default_stream_quality(),
+            shares: Vec::new(),
+            storage_mount_enabled: true,
+            storage_mount_point: None,
         }
     }
 }
@@ -162,6 +172,22 @@ impl AppConfig {
 
     pub fn find_by_addr(&self, addr: SocketAddr) -> Option<&TrustedPeer> {
         self.peers.iter().find(|p| p.addr == addr)
+    }
+
+    pub fn upsert_share(&mut self, share: ShareConfig) {
+        if let Some(existing) = self
+            .shares
+            .iter_mut()
+            .find(|s| s.id == share.id || s.path == share.path)
+        {
+            *existing = share;
+        } else {
+            self.shares.push(share);
+        }
+    }
+
+    pub fn remove_share(&mut self, id: &str) {
+        self.shares.retain(|s| s.id != id);
     }
 }
 

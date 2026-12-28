@@ -9,6 +9,7 @@ use desksplice_platform::{
     virtual_desktop_bounds,
 };
 use desksplice_protocol::{ControlMessage, DisplayRect, InputEvent, OsKind, PeerInfo, ScreenEdge};
+use desksplice_storage::{StorageHost, StorageMesh};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -89,7 +90,17 @@ pub async fn run_host_session(
     session: PeerSession,
     local_info: PeerInfo,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    run_session_inner(session, local_info, ScreenEdge::Left, false, None).await
+    let storage_host = StorageHost::new(AppConfig::load().shares);
+    run_session_inner(
+        session,
+        local_info,
+        ScreenEdge::Left,
+        false,
+        None,
+        Some(storage_host),
+        None,
+    )
+    .await
 }
 
 pub async fn run_host_session_with_events(
@@ -97,7 +108,36 @@ pub async fn run_host_session_with_events(
     local_info: PeerInfo,
     events_tx: mpsc::UnboundedSender<HostSessionEvent>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    run_session_inner(session, local_info, ScreenEdge::Left, false, Some(events_tx)).await
+    let storage_host = StorageHost::new(AppConfig::load().shares);
+    run_session_inner(
+        session,
+        local_info,
+        ScreenEdge::Left,
+        false,
+        Some(events_tx),
+        Some(storage_host),
+        None,
+    )
+    .await
+}
+
+pub async fn run_host_session_with_storage(
+    session: PeerSession,
+    local_info: PeerInfo,
+    events_tx: mpsc::UnboundedSender<HostSessionEvent>,
+    storage_host: StorageHost,
+    storage_mesh: StorageMesh,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_session_inner(
+        session,
+        local_info,
+        ScreenEdge::Left,
+        false,
+        Some(events_tx),
+        Some(storage_host),
+        Some(storage_mesh),
+    )
+    .await
 }
 
 pub async fn run_peer_session(
@@ -105,7 +145,17 @@ pub async fn run_peer_session(
     local_info: PeerInfo,
     peer_edge: ScreenEdge,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    run_session_inner(session, local_info, peer_edge, true, None).await
+    let storage_host = StorageHost::new(AppConfig::load().shares);
+    run_session_inner(
+        session,
+        local_info,
+        peer_edge,
+        true,
+        None,
+        Some(storage_host),
+        None,
+    )
+    .await
 }
 
 async fn run_session_inner(
@@ -114,6 +164,8 @@ async fn run_session_inner(
     peer_edge: ScreenEdge,
     enable_local_capture: bool,
     events_tx: Option<mpsc::UnboundedSender<HostSessionEvent>>,
+    storage_host: Option<StorageHost>,
+    storage_mesh: Option<StorageMesh>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (mut control, input) = session.split();
     control.send(&ControlMessage::Hello(local_info)).await?;
@@ -188,17 +240,43 @@ async fn run_session_inner(
         }
     });
 
+    let remote_peer_name: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let storage_host_task = storage_host
+        .as_ref()
+        .map(|host| host.serve_peer(input.clone()));
+
     let file_input = input.clone();
+    let mesh_for_events = storage_mesh.clone();
+    let peer_name_for_events = remote_peer_name.clone();
     let file_task = tokio::spawn(async move {
         let dest = AppConfig::downloads_dir();
         while let Ok(stream) = file_input.accept_stream().await {
-            if let IncomingStream::File(mut rx) = stream {
-                match rx.save_to_dir(&dest).await {
+            match stream {
+                IncomingStream::File(mut rx) => match rx.save_to_dir(&dest).await {
                     Ok((meta, path)) => {
-                        info!("received file '{}' ({} bytes) -> {}", meta.name, meta.size, path.display());
+                        info!(
+                            "received file '{}' ({} bytes) -> {}",
+                            meta.name,
+                            meta.size,
+                            path.display()
+                        );
                     }
                     Err(err) => warn!("file receive failed: {err}"),
+                },
+                IncomingStream::StorageEvents(mut ev_rx) => {
+                    let mesh_opt = mesh_for_events.clone();
+                    let name_arc = peer_name_for_events.clone();
+                    tokio::spawn(async move {
+                        while let Ok(ev) = ev_rx.recv_event().await {
+                            if let (Some(mesh), Some(peer_name)) =
+                                (&mesh_opt, name_arc.lock().unwrap().clone())
+                            {
+                                mesh.apply_event(&peer_name, ev);
+                            }
+                        }
+                    });
                 }
+                IncomingStream::Video(_) => {}
             }
         }
     });
@@ -279,6 +357,16 @@ async fn run_session_inner(
                             "connected to {} ({:?}, displays={:?})",
                             peer.name, peer.os, peer.displays
                         );
+                        *remote_peer_name.lock().unwrap() = Some(peer.name.clone());
+                        if let Some(mesh) = &storage_mesh {
+                            mesh.attach_peer(peer.name.clone(), input.clone(), Vec::new());
+                            let _ = control.send(&ControlMessage::ListShares).await;
+                        }
+                        if let Some(host) = &storage_host {
+                            let _ = control
+                                .send(&ControlMessage::ShareList(host.list_shares_info()))
+                                .await;
+                        }
                         if let Some(tx) = &events_tx {
                             let _ = tx.send(HostSessionEvent::PeerIdentified {
                                 name: peer.name,
@@ -398,6 +486,22 @@ async fn run_session_inner(
                             if allow { "enabled" } else { "disabled" }
                         );
                     }
+                    ControlMessage::ListShares => {
+                        let shares = storage_host
+                            .as_ref()
+                            .map(|h| h.list_shares_info())
+                            .unwrap_or_default();
+                        if let Err(err) = control.send(&ControlMessage::ShareList(shares)).await {
+                            break Err(Box::new(err));
+                        }
+                    }
+                    ControlMessage::ShareList(shares) => {
+                        if let (Some(mesh), Some(peer_name)) =
+                            (&storage_mesh, remote_peer_name.lock().unwrap().clone())
+                        {
+                            mesh.update_peer_shares(&peer_name, shares);
+                        }
+                    }
                     ControlMessage::MonitorList(_) | ControlMessage::WindowList(_) => {}
                     ControlMessage::Ping(seq) => {
                         if let Err(err) = control.send(&ControlMessage::Pong(seq)).await {
@@ -412,6 +516,14 @@ async fn run_session_inner(
 
     if let Some(task) = stream_task.take() {
         task.abort();
+    }
+    if let Some(task) = storage_host_task {
+        task.abort();
+    }
+    if let (Some(mesh), Some(peer_name)) =
+        (&storage_mesh, remote_peer_name.lock().unwrap().clone())
+    {
+        mesh.detach_peer(&peer_name);
     }
     input_task.abort();
     file_task.abort();

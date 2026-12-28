@@ -166,6 +166,8 @@ pub enum ControlMessage {
     Thumbnail { width: u32, height: u32, jpeg: Vec<u8> },
     StopStream,
     SetElevatedControl(bool),
+    ListShares,
+    ShareList(Vec<crate::storage::ShareInfo>),
     Ping(u64),
     Pong(u64),
 }

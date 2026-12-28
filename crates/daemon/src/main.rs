@@ -444,17 +444,15 @@ fn run_view(
             }
         });
 
-        let mut video_rx = match input.accept_stream().await {
-            Ok(IncomingStream::Video(rx)) => rx,
-            Ok(_) => {
-                error!("unexpected non-video incoming stream");
-                let _ = status_tx.send(format!("{base_title} · Unexpected stream type"));
-                return;
-            }
-            Err(err) => {
-                error!("failed to accept video stream: {err}");
-                let _ = status_tx.send(format!("{base_title} · Video stream failed: {err}"));
-                return;
+        let mut video_rx = loop {
+            match input.accept_stream().await {
+                Ok(IncomingStream::Video(rx)) => break rx,
+                Ok(_) => continue,
+                Err(err) => {
+                    error!("failed to accept video stream: {err}");
+                    let _ = status_tx.send(format!("{base_title} · Video stream failed: {err}"));
+                    return;
+                }
             }
         };
 

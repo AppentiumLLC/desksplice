@@ -14,6 +14,7 @@ desksplice-media = { path = "../media" }
 desksplice-net = { path = "../net" }
 desksplice-platform = { path = "../platform" }
 desksplice-protocol = { path = "../protocol" }
+desksplice-storage = { path = "../storage" }
 serde.workspace = true
 tokio.workspace = true
 toml.workspace = true

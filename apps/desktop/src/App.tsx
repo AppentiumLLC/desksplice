@@ -68,6 +68,35 @@ interface RemoteWindow {
   rect: { x: number; y: number; width: number; height: number };
 }
 
+interface ShareConfig {
+  id: string;
+  name: string;
+  path: string;
+  read_only: boolean;
+}
+
+interface ShareInfo {
+  id: string;
+  name: string;
+  read_only: boolean;
+  total_bytes: number;
+  free_bytes: number;
+}
+
+interface MountStatus {
+  mounted: boolean;
+  mount_point: string;
+  protocol: string;
+  local_url: string;
+  error?: string | null;
+}
+
+interface StorageStatus {
+  mount: MountStatus;
+  local_shares: ShareConfig[];
+  remote_peers: { peer_name: string; shares: ShareInfo[] }[];
+}
+
 const EDGE_SLOTS: { edge: Edge; gridArea: string }[] = [
   { edge: "Top", gridArea: "1 / 2" },
   { edge: "Left", gridArea: "2 / 1" },
@@ -91,6 +120,7 @@ export default function App() {
   const [statusMsg, setStatusMsg] = useState("");
   const [activity, setActivity] = useState<string[]>([]);
   const [thumbnails, setThumbnails] = useState<Partial<Record<Edge, string>>>({});
+  const [storage, setStorage] = useState<StorageStatus | null>(null);
   const [windowPicker, setWindowPicker] = useState<{
     peer: TrustedPeer;
     monitors: RemoteMonitor[];
@@ -105,14 +135,16 @@ export default function App() {
 
   async function refresh() {
     try {
-      const [info, saved, nearby] = await Promise.all([
+      const [info, saved, nearby, storageStatus] = await Promise.all([
         invoke<LocalStatus>("get_status"),
         invoke<TrustedPeer[]>("list_trusted_peers"),
         invoke<LanPeer[]>("list_lan_peers"),
+        invoke<StorageStatus>("get_storage_status"),
       ]);
       setLocal(info);
       setPeers(saved);
       setLanPeers(nearby);
+      setStorage(storageStatus);
       if (!settingsLoadedRef.current) {
         setFps(info.stream_fps || 30);
         setQuality(info.stream_quality || 70);
@@ -293,6 +325,71 @@ export default function App() {
       );
     } catch (err) {
       logEvent(`Viewer failed: ${err}`);
+    }
+  }
+
+  async function addStorageShare() {
+    try {
+      const added = await invoke<ShareConfig | null>("pick_and_add_share", { readOnly: false });
+      if (added) {
+        logEvent(`Shared "${added.name}" across connected devices`);
+        await refresh();
+      }
+    } catch (err) {
+      logEvent(`Share failed: ${err}`);
+    }
+  }
+
+  async function removeStorageShare(id: string) {
+    try {
+      await invoke("remove_share", { id });
+      logEvent(`Stopped sharing "${id}"`);
+      await refresh();
+    } catch (err) {
+      logEvent(`Remove share failed: ${err}`);
+    }
+  }
+
+  async function toggleShareReadOnly(share: ShareConfig) {
+    try {
+      await invoke("toggle_share_readonly", { id: share.id, readOnly: !share.read_only });
+      logEvent(`"${share.name}" is now ${!share.read_only ? "Read-Only" : "Read-Write"}`);
+      await refresh();
+    } catch (err) {
+      logEvent(`Update share failed: ${err}`);
+    }
+  }
+
+  async function mountOrRemountStorage() {
+    try {
+      logEvent("Mounting DeskSplice native drive...");
+      const res = await invoke<MountStatus>("remount_storage", { mountPoint: null });
+      logEvent(
+        res.mounted
+          ? `Mounted native drive at ${res.mount_point} (${res.protocol})`
+          : res.error || "Mount did not complete",
+      );
+      await refresh();
+    } catch (err) {
+      logEvent(`Mount failed: ${err}`);
+    }
+  }
+
+  async function unmountStorage() {
+    try {
+      await invoke("unmount_storage");
+      logEvent("Unmounted DeskSplice drive");
+      await refresh();
+    } catch (err) {
+      logEvent(`Unmount failed: ${err}`);
+    }
+  }
+
+  async function openMountedStorage(subpath?: string) {
+    try {
+      await invoke("open_mounted_storage", { subpath: subpath ?? null });
+    } catch (err) {
+      logEvent(`Open drive failed: ${err}`);
     }
   }
 
@@ -801,6 +898,119 @@ export default function App() {
           )}
         </section>
       )}
+
+      <section className="card">
+        <div className="title-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+          <div>
+            <h2>Storage Mesh (Native Disk Hub)</h2>
+            <div className="meta">
+              {storage?.mount.mounted
+                ? `● Mounted natively at ${storage.mount.mount_point} (${storage.mount.protocol})`
+                : storage?.mount.error
+                  ? `○ Not mounted: ${storage.mount.error}`
+                  : "○ Mounting native drive..."}
+            </div>
+          </div>
+          <div className="peer-actions">
+            {storage?.mount.mounted ? (
+              <>
+                <button onClick={() => openMountedStorage()}>
+                  Open in {local?.os === "MacOs" ? "Finder" : "File Explorer"}
+                </button>
+                <button className="secondary" onClick={mountOrRemountStorage}>
+                  Remount
+                </button>
+                <button className="secondary" onClick={unmountStorage}>
+                  Unmount
+                </button>
+              </>
+            ) : (
+              <button onClick={mountOrRemountStorage}>Mount Native Drive</button>
+            )}
+            <button onClick={addStorageShare}>+ Share SSD / Folder</button>
+          </div>
+        </div>
+
+        <div className="grid" style={{ marginTop: 12 }}>
+          <div>
+            <h2 style={{ marginTop: 0 }}>Shared From This Device</h2>
+            {!storage || storage.local_shares.length === 0 ? (
+              <div className="meta">
+                No disks or folders shared yet. Click <strong>+ Share SSD / Folder</strong> to make a drive available to connected devices.
+              </div>
+            ) : (
+              storage.local_shares.map((s) => (
+                <div key={s.id} className="peer-row">
+                  <div>
+                    <strong>{s.name}</strong>
+                    <div className="meta">
+                      {s.path} · {s.read_only ? "Read-Only" : "Read-Write"}
+                    </div>
+                  </div>
+                  <div className="peer-actions">
+                    <label className="auto-toggle">
+                      <input
+                        type="checkbox"
+                        checked={s.read_only}
+                        onChange={() => toggleShareReadOnly(s)}
+                      />
+                      Read-Only
+                    </label>
+                    <button className="secondary" onClick={() => removeStorageShare(s.id)}>
+                      ×
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div>
+            <h2 style={{ marginTop: 0 }}>Available From Connected Devices</h2>
+            {!storage || storage.remote_peers.length === 0 ? (
+              <div className="meta">
+                Connect to another DeskSplice computer to see its shared SSDs and folders here and in{" "}
+                {local?.os === "MacOs" ? "Finder" : "File Explorer"}.
+              </div>
+            ) : (
+              storage.remote_peers.map((rp) => (
+                <div key={rp.peer_name} className="peer-row" style={{ alignItems: "flex-start" }}>
+                  <div style={{ flex: 1 }}>
+                    <strong>{rp.peer_name}</strong>
+                    {rp.shares.length === 0 ? (
+                      <div className="meta">No folders shared on {rp.peer_name} yet.</div>
+                    ) : (
+                      rp.shares.map((sh) => (
+                        <div
+                          key={sh.id}
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            marginTop: 6,
+                          }}
+                        >
+                          <div className="meta">
+                            <strong>{sh.name}</strong> · {sh.read_only ? "Read-Only" : "Read-Write"}
+                          </div>
+                          {storage.mount.mounted && (
+                            <button
+                              className="secondary"
+                              onClick={() => openMountedStorage(`${rp.peer_name}/${sh.id}`)}
+                            >
+                              Open
+                            </button>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </section>
 
       <footer className="shortcuts-footer">
         Release grab: Ctrl+Opt/Alt+Esc · Move seamless window: Alt+Drag · Fullscreen: F11 · Close viewer: Ctrl/Cmd+Alt+Q

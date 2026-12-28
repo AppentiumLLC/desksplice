@@ -2,14 +2,15 @@
 
 use desksplice_daemon::config::{AppConfig, TrustedPeer, decode_invite, encode_invite};
 use desksplice_daemon::hub::HubController;
-use desksplice_daemon::session::{HostSessionEvent, run_host_session_with_events};
+use desksplice_daemon::session::{HostSessionEvent, run_host_session_with_storage};
 use desksplice_net::{DeviceIdentity, LanDiscovery, QuicClient, QuicServer, local_lan_ip};
 use desksplice_platform::{
     PermissionStatus, check_permissions, is_running_elevated, primary_display,
 };
 use desksplice_protocol::{
-    ControlMessage, DeviceId, MonitorInfo, OsKind, PeerInfo, ScreenEdge, WindowInfo,
+    ControlMessage, DeviceId, MonitorInfo, OsKind, PeerInfo, ScreenEdge, ShareInfo, WindowInfo,
 };
+use desksplice_storage::{MountHandle, MountStatus, ShareConfig, StorageHost, StorageMesh};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -65,6 +66,19 @@ struct LanPeerDto {
     fingerprint: String,
 }
 
+#[derive(Clone, Serialize)]
+struct RemotePeerSharesDto {
+    peer_name: String,
+    shares: Vec<ShareInfo>,
+}
+
+#[derive(Clone, Serialize)]
+struct StorageStatusDto {
+    mount: MountStatus,
+    local_shares: Vec<ShareConfig>,
+    remote_peers: Vec<RemotePeerSharesDto>,
+}
+
 struct AppState {
     device_id: DeviceId,
     name: String,
@@ -74,6 +88,9 @@ struct AppState {
     lan_peers: Arc<Mutex<HashMap<String, LanPeerDto>>>,
     incoming_clients: Arc<Mutex<HashMap<String, IncomingClientEntry>>>,
     hub: HubController,
+    storage_host: StorageHost,
+    storage_mesh: StorageMesh,
+    mount_handle: Arc<Mutex<Option<MountHandle>>>,
     _discovery: Option<LanDiscovery>,
 }
 
@@ -532,25 +549,195 @@ async fn pick_and_send_file(
 fn open_downloads_folder() -> Result<(), String> {
     let dir = AppConfig::downloads_dir();
     let _ = std::fs::create_dir_all(&dir);
+    open_path_in_os(&dir)
+}
+
+fn open_path_in_os(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = Command::new("open");
-        c.arg(&dir);
+        c.arg(path);
         c
     };
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = Command::new("explorer");
-        c.arg(&dir);
+        c.arg(path);
         c
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let mut cmd = {
         let mut c = Command::new("xdg-open");
-        c.arg(&dir);
+        c.arg(path);
         c
     };
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_storage_status(state: State<'_, AppState>) -> StorageStatusDto {
+    let mount = state
+        .mount_handle
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|h| h.status())
+        .unwrap_or_else(|| MountStatus {
+            mounted: false,
+            mount_point: String::new(),
+            protocol: if cfg!(target_os = "windows") {
+                "WebDAV".into()
+            } else {
+                "NFSv3".into()
+            },
+            local_url: String::new(),
+            error: None,
+        });
+    let local_shares = state.storage_host.shares();
+    let remote_peers = state
+        .storage_mesh
+        .list_remote_peers()
+        .into_iter()
+        .map(|p| RemotePeerSharesDto {
+            peer_name: p.peer_name,
+            shares: p.shares,
+        })
+        .collect();
+    StorageStatusDto {
+        mount,
+        local_shares,
+        remote_peers,
+    }
+}
+
+#[tauri::command]
+async fn pick_and_add_share(
+    state: State<'_, AppState>,
+    read_only: Option<bool>,
+) -> Result<Option<ShareConfig>, String> {
+    let picked = tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Choose an SSD or folder to share across DeskSplice")
+            .pick_folder()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+    let display_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            path.to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .replace(':', "")
+        });
+    let id = ShareConfig::sanitize_id(&display_name);
+    let share = ShareConfig {
+        id,
+        name: display_name,
+        path,
+        read_only: read_only.unwrap_or(false),
+    };
+    let mut cfg = AppConfig::load();
+    cfg.upsert_share(share.clone());
+    cfg.save().map_err(|e| e.to_string())?;
+    state.storage_host.set_shares(cfg.shares);
+    Ok(Some(share))
+}
+
+#[tauri::command]
+fn remove_share(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let mut cfg = AppConfig::load();
+    cfg.remove_share(&id);
+    cfg.save().map_err(|e| e.to_string())?;
+    state.storage_host.set_shares(cfg.shares);
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_share_readonly(
+    state: State<'_, AppState>,
+    id: String,
+    read_only: bool,
+) -> Result<(), String> {
+    let mut cfg = AppConfig::load();
+    for s in &mut cfg.shares {
+        if s.id == id {
+            s.read_only = read_only;
+        }
+    }
+    cfg.save().map_err(|e| e.to_string())?;
+    state.storage_host.set_shares(cfg.shares);
+    Ok(())
+}
+
+#[tauri::command]
+async fn remount_storage(
+    state: State<'_, AppState>,
+    mount_point: Option<String>,
+) -> Result<MountStatus, String> {
+    {
+        let mut guard = state.mount_handle.lock().unwrap();
+        if let Some(mut old) = guard.take() {
+            old.unmount();
+        }
+    }
+    let mut cfg = AppConfig::load();
+    cfg.storage_mount_enabled = true;
+    if let Some(mp) = &mount_point {
+        let trimmed = mp.trim();
+        cfg.storage_mount_point = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    let _ = cfg.save();
+
+    let handle = MountHandle::mount_native(
+        state.storage_mesh.clone(),
+        cfg.storage_mount_point.clone(),
+    )
+    .await;
+    let status = handle.status();
+    *state.mount_handle.lock().unwrap() = Some(handle);
+    Ok(status)
+}
+
+#[tauri::command]
+fn unmount_storage(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(mut old) = state.mount_handle.lock().unwrap().take() {
+        old.unmount();
+    }
+    let mut cfg = AppConfig::load();
+    cfg.storage_mount_enabled = false;
+    cfg.save().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_mounted_storage(
+    state: State<'_, AppState>,
+    subpath: Option<String>,
+) -> Result<(), String> {
+    let mp = state
+        .mount_handle
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|h| h.status().mount_point)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Storage mesh is not mounted yet".to_string())?;
+    let mut target = PathBuf::from(mp);
+    if let Some(sub) = subpath {
+        for seg in sub.split(['/', '\\']).filter(|s| !s.is_empty()) {
+            target.push(seg);
+        }
+    }
+    open_path_in_os(&target)
 }
 
 #[tauri::command]
@@ -607,13 +794,35 @@ fn main() {
     let incoming_clients: Arc<Mutex<HashMap<String, IncomingClientEntry>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
+    let initial_cfg = AppConfig::load();
+    let storage_host =
+        tauri::async_runtime::block_on(async { StorageHost::new(initial_cfg.shares.clone()) });
+    let storage_mesh = StorageMesh::new();
+    let mount_handle: Arc<Mutex<Option<MountHandle>>> = Arc::new(Mutex::new(None));
+
+    if initial_cfg.storage_mount_enabled {
+        let mesh_for_mount = storage_mesh.clone();
+        let mount_slot = mount_handle.clone();
+        let preferred = initial_cfg.storage_mount_point.clone();
+        tauri::async_runtime::spawn(async move {
+            let handle = MountHandle::mount_native(mesh_for_mount, preferred).await;
+            *mount_slot.lock().unwrap() = Some(handle);
+        });
+    }
+
     let initial_info = PeerInfo {
         id: device_id,
         name: name.clone(),
         os: OsKind::current(),
         displays: vec![primary_display()],
     };
-    let hub = tauri::async_runtime::block_on(async { HubController::start(initial_info) });
+    let hub = tauri::async_runtime::block_on(async {
+        HubController::start_with_storage(
+            initial_info,
+            Some(storage_host.clone()),
+            Some(storage_mesh.clone()),
+        )
+    });
 
     let discovery = LanDiscovery::new().ok();
     if let Some(disc) = &discovery {
@@ -661,6 +870,8 @@ fn main() {
     let host_name = name.clone();
     let incoming_map = incoming_clients.clone();
     let next_incoming_id = Arc::new(AtomicU64::new(1));
+    let host_storage = storage_host.clone();
+    let mesh_storage = storage_mesh.clone();
     tauri::async_runtime::spawn(async move {
         let bind_addr: SocketAddr = ([0, 0, 0, 0], DEFAULT_PORT).into();
         let Ok(server) = QuicServer::bind(bind_addr, &identity) else {
@@ -698,8 +909,17 @@ fn main() {
 
             let map_for_cleanup = incoming_map.clone();
             let id_for_cleanup = id.clone();
+            let sess_storage_host = host_storage.clone();
+            let sess_storage_mesh = mesh_storage.clone();
             let handle = tauri::async_runtime::spawn(async move {
-                let _ = run_host_session_with_events(session, local_info, ev_tx).await;
+                let _ = run_host_session_with_storage(
+                    session,
+                    local_info,
+                    ev_tx,
+                    sess_storage_host,
+                    sess_storage_mesh,
+                )
+                .await;
                 map_for_cleanup.lock().unwrap().remove(&id_for_cleanup);
             });
 
@@ -760,8 +980,13 @@ fn main() {
         lan_peers,
         incoming_clients,
         hub,
+        storage_host,
+        storage_mesh,
+        mount_handle: mount_handle.clone(),
         _discovery: discovery,
     };
+
+    let mount_for_quit = mount_handle;
 
     tauri::Builder::default()
         .manage(state)
@@ -773,21 +998,27 @@ fn main() {
                 let _ = window.hide();
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
             let show = MenuItem::with_id(app, "show", "Open DeskSplice", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
+            let quit_mount = mount_for_quit.clone();
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
                 .menu(&menu)
-                .on_menu_event(|app, event| match event.id.as_ref() {
+                .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.show();
                             let _ = win.set_focus();
                         }
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        if let Some(mut handle) = quit_mount.lock().unwrap().take() {
+                            handle.unmount();
+                        }
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .build(app)?;
@@ -813,7 +1044,14 @@ fn main() {
             send_file_to_peer,
             pick_and_send_file,
             open_downloads_folder,
-            open_remote_viewer
+            open_remote_viewer,
+            get_storage_status,
+            pick_and_add_share,
+            remove_share,
+            toggle_share_readonly,
+            remount_storage,
+            unmount_storage,
+            open_mounted_storage
         ])
         .run(tauri::generate_context!())
         .expect("error while running DeskSplice");

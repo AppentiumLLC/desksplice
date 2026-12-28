@@ -1,9 +1,10 @@
 use crate::session::{check_edge_cross, entry_point};
-use desksplice_net::{InputChannel, PeerSession};
+use desksplice_net::{IncomingStream, InputChannel, PeerSession};
 use desksplice_platform::{
     CaptureEvent, CaptureHandle, SystemClipboard, start_input_capture, virtual_desktop_bounds,
 };
 use desksplice_protocol::{ControlMessage, InputEvent, KeyCode, OsKind, PeerInfo, ScreenEdge};
+use desksplice_storage::{StorageHost, StorageMesh};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,12 +18,15 @@ const THUMBNAIL_MAX_WIDTH: u32 = 320;
 
 struct AttachedPeer {
     addr: String,
+    peer_name: Arc<Mutex<Option<String>>>,
     remote_os: Option<OsKind>,
     swap_cmd_ctrl: bool,
     reverse_scroll: bool,
     control_tx: mpsc::UnboundedSender<ControlMessage>,
     input: InputChannel,
     reader_task: tokio::task::JoinHandle<()>,
+    storage_host_task: Option<tokio::task::JoinHandle<()>>,
+    storage_events_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 enum HubCommand {
@@ -65,6 +69,14 @@ pub struct HubController {
 
 impl HubController {
     pub fn start(local_info: PeerInfo) -> Self {
+        Self::start_with_storage(local_info, None, None)
+    }
+
+    pub fn start_with_storage(
+        local_info: PeerInfo,
+        storage_host: Option<StorageHost>,
+        storage_mesh: Option<StorageMesh>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let connected = Arc::new(Mutex::new(HashMap::new()));
         let latencies = Arc::new(Mutex::new(HashMap::new()));
@@ -82,6 +94,8 @@ impl HubController {
             connected,
             latencies,
             thumbnails,
+            storage_host,
+            storage_mesh,
         ));
         controller
     }
@@ -148,6 +162,8 @@ async fn run_hub_loop(
     connected_snapshot: Arc<Mutex<HashMap<ScreenEdge, String>>>,
     latencies_snapshot: Arc<Mutex<HashMap<ScreenEdge, u64>>>,
     thumbnails_snapshot: Arc<Mutex<HashMap<ScreenEdge, Vec<u8>>>>,
+    storage_host: Option<StorageHost>,
+    storage_mesh: Option<StorageMesh>,
 ) {
     let local_display = virtual_desktop_bounds();
     let mut clipboard = SystemClipboard::new().ok();
@@ -272,12 +288,53 @@ async fn run_hub_loop(
                     } => {
                         if let Some(old) = peers.remove(&edge) {
                             old.reader_task.abort();
+                            if let Some(t) = old.storage_host_task {
+                                t.abort();
+                            }
+                            if let Some(t) = old.storage_events_task {
+                                t.abort();
+                            }
+                            if let (Some(mesh), Some(name)) =
+                                (&storage_mesh, old.peer_name.lock().unwrap().clone())
+                            {
+                                mesh.detach_peer(&name);
+                            }
                         }
                         let (mut control, input) = session.split();
                         let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<ControlMessage>();
                         let _ = peer_tx.send(ControlMessage::Hello(local_info.clone()));
                         let _ = peer_tx.send(ControlMessage::SetElevatedControl(allow_elevated));
+                        let _ = peer_tx.send(ControlMessage::ListShares);
+                        if let Some(host) = &storage_host {
+                            let _ = peer_tx.send(ControlMessage::ShareList(host.list_shares_info()));
+                        }
                         let hub_tx = cmd_tx.clone();
+                        let peer_name_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+                        let storage_host_task = storage_host
+                            .as_ref()
+                            .map(|host| host.serve_peer(input.clone()));
+
+                        let storage_events_task = storage_mesh.as_ref().map(|mesh| {
+                            let ev_input = input.clone();
+                            let ev_mesh = mesh.clone();
+                            let ev_name = peer_name_slot.clone();
+                            tokio::spawn(async move {
+                                while let Ok(stream) = ev_input.accept_stream().await {
+                                    if let IncomingStream::StorageEvents(mut ev_rx) = stream {
+                                        let m = ev_mesh.clone();
+                                        let n = ev_name.clone();
+                                        tokio::spawn(async move {
+                                            while let Ok(ev) = ev_rx.recv_event().await {
+                                                if let Some(peer_name) = n.lock().unwrap().clone() {
+                                                    m.apply_event(&peer_name, ev);
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            })
+                        });
 
                         let reader_task = tokio::spawn(async move {
                             loop {
@@ -302,12 +359,15 @@ async fn run_hub_loop(
 
                         peers.insert(edge, AttachedPeer {
                             addr: addr.clone(),
+                            peer_name: peer_name_slot,
                             remote_os: None,
                             swap_cmd_ctrl,
                             reverse_scroll,
                             control_tx: peer_tx,
                             input,
                             reader_task,
+                            storage_host_task,
+                            storage_events_task,
                         });
                         connected_snapshot.lock().unwrap().insert(edge, addr);
                     }
@@ -329,6 +389,17 @@ async fn run_hub_loop(
                     HubCommand::Detach { edge } | HubCommand::PeerDisconnected { edge } => {
                         if let Some(old) = peers.remove(&edge) {
                             old.reader_task.abort();
+                            if let Some(t) = old.storage_host_task {
+                                t.abort();
+                            }
+                            if let Some(t) = old.storage_events_task {
+                                t.abort();
+                            }
+                            if let (Some(mesh), Some(name)) =
+                                (&storage_mesh, old.peer_name.lock().unwrap().clone())
+                            {
+                                mesh.detach_peer(&name);
+                            }
                         }
                         connected_snapshot.lock().unwrap().remove(&edge);
                         latencies_snapshot.lock().unwrap().remove(&edge);
@@ -345,10 +416,31 @@ async fn run_hub_loop(
                             ControlMessage::Hello(info) => {
                                 if let Some(peer) = peers.get_mut(&edge) {
                                     peer.remote_os = Some(info.os);
+                                    *peer.peer_name.lock().unwrap() = Some(info.name.clone());
+                                    if let Some(mesh) = &storage_mesh {
+                                        mesh.attach_peer(info.name, peer.input.clone(), Vec::new());
+                                        let _ = peer.control_tx.send(ControlMessage::ListShares);
+                                    }
                                     let _ = peer.control_tx.send(ControlMessage::Ping(now_ms()));
                                     let _ = peer.control_tx.send(ControlMessage::RequestThumbnail {
                                         max_width: THUMBNAIL_MAX_WIDTH,
                                     });
+                                }
+                            }
+                            ControlMessage::ListShares => {
+                                if let Some(peer) = peers.get(&edge) {
+                                    let shares = storage_host
+                                        .as_ref()
+                                        .map(|h| h.list_shares_info())
+                                        .unwrap_or_default();
+                                    let _ = peer.control_tx.send(ControlMessage::ShareList(shares));
+                                }
+                            }
+                            ControlMessage::ShareList(shares) => {
+                                if let (Some(mesh), Some(peer)) = (&storage_mesh, peers.get(&edge))
+                                    && let Some(name) = peer.peer_name.lock().unwrap().clone()
+                                {
+                                    mesh.update_peer_shares(&name, shares);
                                 }
                             }
                             ControlMessage::LeaveScreen if active_edge == Some(edge) => {

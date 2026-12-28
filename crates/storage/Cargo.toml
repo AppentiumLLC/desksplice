@@ -1,0 +1,13 @@
+[package]
+name = "desksplice-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+desksplice-net = { path = "../net" }
+desksplice-protocol = { path = "../protocol" }
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
