@@ -77,7 +77,7 @@ impl WinFspMount {
                     .supports_posix_unlink_rename(true);
 
                 let ctx = DeskSpliceWinFsp { mesh, rt };
-                let mut host = match FileSystemHost::new(params, ctx) {
+                let mut host: FileSystemHost<DeskSpliceWinFsp> = match FileSystemHost::new(params, ctx) {
                     Ok(h) => h,
                     Err(e) => {
                         let _ = ready_tx.send(Err(format!("WinFsp FileSystemHost::new failed: {e}")));
