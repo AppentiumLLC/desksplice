@@ -241,6 +241,7 @@ async fn run_session_inner(
     });
 
     let remote_peer_name: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let mut storage_session_id: Option<u64> = None;
     let storage_host_task = storage_host
         .as_ref()
         .map(|host| host.serve_peer(input.clone()));
@@ -359,7 +360,8 @@ async fn run_session_inner(
                         );
                         *remote_peer_name.lock().unwrap() = Some(peer.name.clone());
                         if let Some(mesh) = &storage_mesh {
-                            mesh.attach_peer(peer.name.clone(), input.clone(), Vec::new());
+                            storage_session_id =
+                                Some(mesh.attach_peer(peer.name.clone(), input.clone(), Vec::new()));
                             let _ = control.send(&ControlMessage::ListShares).await;
                         }
                         if let Some(host) = &storage_host {
@@ -520,10 +522,12 @@ async fn run_session_inner(
     if let Some(task) = storage_host_task {
         task.abort();
     }
-    if let (Some(mesh), Some(peer_name)) =
-        (&storage_mesh, remote_peer_name.lock().unwrap().clone())
-    {
-        mesh.detach_peer(&peer_name);
+    if let (Some(mesh), Some(peer_name), Some(sid)) = (
+        &storage_mesh,
+        remote_peer_name.lock().unwrap().clone(),
+        storage_session_id,
+    ) {
+        mesh.detach_peer_session(&peer_name, sid);
     }
     input_task.abort();
     file_task.abort();

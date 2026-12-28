@@ -90,6 +90,8 @@ impl WinFspMount {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
+                let drive_tag = drive_owned.trim_end_matches(':');
+                let net_prefix = format!(r"\DeskSplice\{drive_tag}");
                 let mut params = VolumeParams::new();
                 params
                     .sector_size(4096)
@@ -97,7 +99,7 @@ impl WinFspMount {
                     .max_component_length(255)
                     .volume_creation_time(unix_ms_to_filetime(now_ms))
                     .volume_serial_number(0x4453_504C)
-                    .prefix(r"\DeskSplice\Storage")
+                    .prefix(&net_prefix)
                     .filesystem_name("NTFS")
                     .case_preserved_names(true)
                     .unicode_on_disk(true)

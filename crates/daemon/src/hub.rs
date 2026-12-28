@@ -19,6 +19,7 @@ const THUMBNAIL_MAX_WIDTH: u32 = 320;
 struct AttachedPeer {
     addr: String,
     peer_name: Arc<Mutex<Option<String>>>,
+    storage_session_id: Option<u64>,
     remote_os: Option<OsKind>,
     swap_cmd_ctrl: bool,
     reverse_scroll: bool,
@@ -294,10 +295,12 @@ async fn run_hub_loop(
                             if let Some(t) = old.storage_events_task {
                                 t.abort();
                             }
-                            if let (Some(mesh), Some(name)) =
-                                (&storage_mesh, old.peer_name.lock().unwrap().clone())
-                            {
-                                mesh.detach_peer(&name);
+                            if let (Some(mesh), Some(name), Some(sid)) = (
+                                &storage_mesh,
+                                old.peer_name.lock().unwrap().clone(),
+                                old.storage_session_id,
+                            ) {
+                                mesh.detach_peer_session(&name, sid);
                             }
                         }
                         let (mut control, input) = session.split();
@@ -360,6 +363,7 @@ async fn run_hub_loop(
                         peers.insert(edge, AttachedPeer {
                             addr: addr.clone(),
                             peer_name: peer_name_slot,
+                            storage_session_id: None,
                             remote_os: None,
                             swap_cmd_ctrl,
                             reverse_scroll,
@@ -395,10 +399,12 @@ async fn run_hub_loop(
                             if let Some(t) = old.storage_events_task {
                                 t.abort();
                             }
-                            if let (Some(mesh), Some(name)) =
-                                (&storage_mesh, old.peer_name.lock().unwrap().clone())
-                            {
-                                mesh.detach_peer(&name);
+                            if let (Some(mesh), Some(name), Some(sid)) = (
+                                &storage_mesh,
+                                old.peer_name.lock().unwrap().clone(),
+                                old.storage_session_id,
+                            ) {
+                                mesh.detach_peer_session(&name, sid);
                             }
                         }
                         connected_snapshot.lock().unwrap().remove(&edge);
@@ -418,7 +424,11 @@ async fn run_hub_loop(
                                     peer.remote_os = Some(info.os);
                                     *peer.peer_name.lock().unwrap() = Some(info.name.clone());
                                     if let Some(mesh) = &storage_mesh {
-                                        mesh.attach_peer(info.name, peer.input.clone(), Vec::new());
+                                        peer.storage_session_id = Some(mesh.attach_peer(
+                                            info.name,
+                                            peer.input.clone(),
+                                            Vec::new(),
+                                        ));
                                         let _ = peer.control_tx.send(ControlMessage::ListShares);
                                     }
                                     let _ = peer.control_tx.send(ControlMessage::Ping(now_ms()));

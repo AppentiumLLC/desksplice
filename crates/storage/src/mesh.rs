@@ -4,6 +4,7 @@ use desksplice_protocol::{
     StorageEvent, StorageRequest, StorageResponse,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -232,11 +233,14 @@ impl PeerCache {
 }
 
 struct ConnectedPeer {
+    session_id: u64,
     peer_name: String,
     channel: InputChannel,
     shares: Vec<ShareInfo>,
     cache: PeerCache,
 }
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Default)]
 pub struct StorageMesh {
@@ -258,18 +262,20 @@ impl StorageMesh {
         Self::default()
     }
 
-    pub fn attach_peer(&self, peer_name: String, channel: InputChannel, shares: Vec<ShareInfo>) {
+    pub fn attach_peer(&self, peer_name: String, channel: InputChannel, shares: Vec<ShareInfo>) -> u64 {
+        let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let clean = sanitize_segment(&peer_name);
         let key = clean.to_ascii_lowercase();
         let needs_fetch = shares.is_empty();
         info!(
-            "storage mesh attached peer '{}' with {} share(s)",
+            "storage mesh attached peer '{}' (session {session_id}) with {} share(s)",
             clean,
             shares.len()
         );
         self.peers.write().unwrap().insert(
             key,
             ConnectedPeer {
+                session_id,
                 peer_name: clean.clone(),
                 channel: channel.clone(),
                 shares,
@@ -286,6 +292,7 @@ impl StorageMesh {
                 }
             });
         }
+        session_id
     }
 
     pub fn update_peer_shares(&self, peer_name: &str, shares: Vec<ShareInfo>) {
@@ -318,6 +325,19 @@ impl StorageMesh {
         let key = sanitize_segment(peer_name).to_ascii_lowercase();
         if let Some(removed) = self.peers.write().unwrap().remove(&key) {
             info!("storage mesh detached peer '{}'", removed.peer_name);
+        }
+    }
+
+    pub fn detach_peer_session(&self, peer_name: &str, session_id: u64) {
+        let key = sanitize_segment(peer_name).to_ascii_lowercase();
+        let mut guard = self.peers.write().unwrap();
+        if guard.get(&key).is_some_and(|p| p.session_id == session_id) {
+            if let Some(removed) = guard.remove(&key) {
+                info!(
+                    "storage mesh detached peer '{}' (session {session_id})",
+                    removed.peer_name
+                );
+            }
         }
     }
 
