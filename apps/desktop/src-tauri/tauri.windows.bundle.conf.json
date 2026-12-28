@@ -1,0 +1,13 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/deskspliced"],
+    "resources": {
+      "resources/winfsp.msi": "resources/winfsp.msi"
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "./windows/hooks.nsh"
+      }
+    }
+  }
+}

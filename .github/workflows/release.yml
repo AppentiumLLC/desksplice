@@ -54,19 +54,29 @@ jobs:
           mkdir -p apps/desktop/src-tauri/binaries
           cp "target/release/deskspliced${{ matrix.bin_ext }}" "apps/desktop/src-tauri/binaries/deskspliced-${{ matrix.target }}${{ matrix.bin_ext }}"
 
-      - name: Build and stage deskspliced sidecar (Windows)
+      - name: Build and stage deskspliced sidecar & WinFsp MSI (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           cargo build --release -p desksplice-daemon
           New-Item -ItemType Directory -Force -Path apps/desktop/src-tauri/binaries | Out-Null
           Copy-Item "target/release/deskspliced${{ matrix.bin_ext }}" "apps/desktop/src-tauri/binaries/deskspliced-${{ matrix.target }}${{ matrix.bin_ext }}"
+          New-Item -ItemType Directory -Force -Path apps/desktop/src-tauri/resources | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi" -OutFile "apps/desktop/src-tauri/resources/winfsp.msi"
 
-      - name: Install frontend dependencies and build installer
+      - name: Install frontend dependencies and build installer (macOS)
+        if: runner.os == 'macOS'
         working-directory: apps/desktop
         run: |
           npm ci
           npm run tauri build -- --config src-tauri/tauri.bundle.conf.json
+
+      - name: Install frontend dependencies and build installer (Windows)
+        if: runner.os == 'Windows'
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run tauri build -- --config src-tauri/tauri.windows.bundle.conf.json
 
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4
