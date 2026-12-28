@@ -52,22 +52,8 @@ impl LanDiscovery {
         port: u16,
         fingerprint: &str,
     ) -> Result<(), DiscoveryError> {
-        let host_label: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        let host_label = host_label.trim_matches('-');
-        let host = if host_label.is_empty() {
-            "desksplice.local.".to_string()
-        } else {
-            format!("{host_label}.local.")
-        };
+        // Use a DeskSplice-scoped mDNS host so mdns-sd never collides with macOS mDNSResponder's OS hostname.
+        let host = mdns_host_name(device_id);
         let mut props = HashMap::new();
         props.insert("id".to_string(), device_id.to_string());
         let fp = fingerprint.trim();
@@ -114,5 +100,37 @@ impl LanDiscovery {
             .ok();
 
         Ok(rx)
+    }
+}
+
+impl Drop for LanDiscovery {
+    fn drop(&mut self) {
+        let _ = self.daemon.shutdown();
+    }
+}
+
+fn mdns_host_name(device_id: &str) -> String {
+    let short_id: String = device_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
+    if short_id.is_empty() {
+        "desksplice-node.local.".to_string()
+    } else {
+        format!("desksplice-{short_id}.local.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mdns_host_is_scoped_away_from_os_hostname() {
+        let host = mdns_host_name("a1b2c3d4-e5f6-7890");
+        assert_eq!(host, "desksplice-a1b2c3d4e5f6.local.");
+        assert!(host.starts_with("desksplice-"));
+        assert!(host.ends_with(".local."));
     }
 }
