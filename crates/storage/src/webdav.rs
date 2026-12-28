@@ -311,7 +311,11 @@ async fn handle_propfind(mesh: &StorageMesh, req: &HttpRequest) -> HttpResponse 
     let mut xml = String::from(r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">"#);
     let base_clean = req.path.trim_matches('/');
     let base_href = format_href(base_clean, attr.kind == FileKind::Directory);
-    let base_name = base_clean.rsplit('/').next().unwrap_or("DeskSplice");
+    let base_name = if base_clean.is_empty() {
+        "DeskSplice"
+    } else {
+        base_clean.rsplit('/').next().unwrap_or("DeskSplice")
+    };
     append_prop_response(&mut xml, &base_href, base_name, &attr);
 
     if depth != "0" && attr.kind == FileKind::Directory {

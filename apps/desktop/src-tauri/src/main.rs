@@ -23,6 +23,7 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, State};
 
 const DEFAULT_PORT: u16 = 41820;
+const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:41829";
 
 #[derive(Clone, Serialize)]
 struct IncomingClientDto {
@@ -798,6 +799,18 @@ fn open_remote_viewer(
 }
 
 fn main() {
+    // Enforce single instance so duplicate DeskSplice processes never create duplicate Z:/Y: drives.
+    let single_instance_listener = match std::net::TcpListener::bind(SINGLE_INSTANCE_ADDR) {
+        Ok(listener) => listener,
+        Err(_) => {
+            if let Ok(mut stream) = std::net::TcpStream::connect(SINGLE_INSTANCE_ADDR) {
+                use std::io::Write;
+                let _ = stream.write_all(b"SHOW");
+            }
+            return;
+        }
+    };
+
     let device_id = DeviceId::random();
     let name = default_device_name();
     let identity = DeviceIdentity::load_or_generate(&AppConfig::dir(), &name)
@@ -1013,6 +1026,20 @@ fn main() {
             }
         })
         .setup(move |app| {
+            // Wake main window when a second launch signals our single-instance listener.
+            let app_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                for stream in single_instance_listener.incoming() {
+                    if stream.is_ok() {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                }
+            });
+
             let show = MenuItem::with_id(app, "show", "Open DeskSplice", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;

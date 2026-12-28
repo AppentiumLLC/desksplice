@@ -39,7 +39,29 @@ const WINDOWS_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
 static WINFSP_INIT: OnceLock<Result<FspInit, String>> = OnceLock::new();
 
 fn ensure_winfsp_init() -> Result<(), String> {
-    match WINFSP_INIT.get_or_init(|| winfsp::winfsp_init().map_err(|e| format!("{e:?}"))) {
+    match WINFSP_INIT.get_or_init(|| {
+        // Ensure standard WinFsp install bin directories are on PATH so delayload finds winfsp-x64.dll.
+        let mut extra = Vec::new();
+        for dir in [
+            r"C:\Program Files (x86)\WinFsp\bin",
+            r"C:\Program Files\WinFsp\bin",
+        ] {
+            if std::path::Path::new(dir).exists() {
+                extra.push(dir);
+            }
+        }
+        if !extra.is_empty() {
+            let cur = std::env::var_os("PATH").unwrap_or_default();
+            let mut new_path = std::ffi::OsString::from(extra.join(";"));
+            if !cur.is_empty() {
+                new_path.push(";");
+                new_path.push(cur);
+            }
+            // SAFETY: called once under OnceLock before WinFsp LoadLibraryW.
+            unsafe { std::env::set_var("PATH", new_path) };
+        }
+        winfsp::winfsp_init().map_err(|e| format!("{e:?}"))
+    }) {
         Ok(_) => Ok(()),
         Err(e) => Err(e.clone()),
     }
@@ -73,6 +95,7 @@ impl WinFspMount {
                     .case_preserved_names(true)
                     .unicode_on_disk(true)
                     .file_info_timeout(1000)
+                    .irp_timeout(60_000)
                     .post_cleanup_when_modified_only(true)
                     .supports_posix_unlink_rename(true);
 
@@ -409,9 +432,13 @@ impl FileSystemContext for DeskSpliceWinFsp {
     ) -> FspResult<()> {
         let from = win_to_mesh_path(file_name);
         let to = win_to_mesh_path(new_file_name);
-        self.rt
-            .block_on(self.mesh.rename(&from, &to, replace_if_exists))
-            .map_err(vfs_to_fsp)?;
+        let res = self
+            .rt
+            .block_on(self.mesh.rename(&from, &to, replace_if_exists));
+        if let Err(ref e) = res {
+            warn!("winfsp rename failed: from='{from}' to='{to}' replace={replace_if_exists} err={e}");
+        }
+        res.map_err(vfs_to_fsp)?;
         *context.path.write().unwrap() = to;
         Ok(())
     }

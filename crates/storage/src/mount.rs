@@ -222,23 +222,23 @@ impl MountHandle {
 
     #[cfg(target_os = "macos")]
     async fn mount_macos(mesh: StorageMesh, preferred_mount: Option<String>) -> Self {
-        let server = match NfsServer::start(mesh).await {
+        let server = match WebDavServer::start(mesh).await {
             Ok(s) => s,
             Err(err) => {
-                let dummy = NfsServer::start(StorageMesh::new()).await.unwrap();
+                let dummy = WebDavServer::start(StorageMesh::new()).await.unwrap();
                 return Self {
-                    backend: LocalBackend::Nfs(dummy),
+                    backend: LocalBackend::WebDav(dummy),
                     status: MountStatus {
                         mounted: false,
                         mount_point: String::new(),
-                        protocol: "NFSv3".into(),
+                        protocol: "WebDAV".into(),
                         local_url: String::new(),
-                        error: Some(format!("failed to start local NFSv3 server: {err}")),
+                        error: Some(format!("failed to start local WebDAV server: {err}")),
                     },
                 };
             }
         };
-        let port = server.port();
+        let url = server.url();
         let mount_dir = preferred_mount
             .map(PathBuf::from)
             .unwrap_or_else(default_macos_mount_point);
@@ -246,39 +246,39 @@ impl MountHandle {
         let _ = std::fs::create_dir_all(&mount_dir);
 
         // Clean any stale mount from a previous crash before mounting.
+        let _ = Command::new("diskutil")
+            .args(["unmount", "force", &mount_str])
+            .output();
         let _ = Command::new("umount").args(["-f", &mount_str]).output();
 
-        let opts = format!(
-            "vers=3,tcp,nolocks,port={port},mountport={port},soft,timeo=50,retrans=2,rsize=65536,wsize=65536"
-        );
-        let output = Command::new("mount_nfs")
-            .args(["-o", &opts, "127.0.0.1:/", &mount_str])
+        // mount_webdav works natively on macOS without root/sudo or kernel extensions
+        // and shows up directly in Finder.
+        let output = Command::new("mount_webdav")
+            .args(["-v", "DeskSplice", &url, &mount_str])
             .output();
 
-        let local_url = format!("nfs://127.0.0.1:{port}/");
         let (mounted, error) = match output {
             Ok(out) if out.status.success() => {
-                info!("mounted DeskSplice storage at {mount_str} -> {local_url}");
+                info!("mounted DeskSplice storage at {mount_str} -> {url}");
                 (true, None)
             }
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                warn!("macos mount_nfs failed: {stderr}");
-                (
-                    false,
-                    Some(format!("mount_nfs failed: {stderr}")),
-                )
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let msg = if !stderr.is_empty() { stderr } else { stdout };
+                warn!("macos mount_webdav failed: {msg}");
+                (false, Some(format!("mount_webdav failed: {msg}")))
             }
-            Err(err) => (false, Some(format!("failed to run mount_nfs: {err}"))),
+            Err(err) => (false, Some(format!("failed to run mount_webdav: {err}"))),
         };
 
         Self {
-            backend: LocalBackend::Nfs(server),
+            backend: LocalBackend::WebDav(server),
             status: MountStatus {
                 mounted,
                 mount_point: mount_str,
-                protocol: "NFSv3".into(),
-                local_url,
+                protocol: "WebDAV".into(),
+                local_url: url,
                 error,
             },
         }

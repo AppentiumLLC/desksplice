@@ -277,7 +277,7 @@ impl StorageHost {
             .read()
             .unwrap()
             .iter()
-            .find(|s| s.id == share_id || s.name == share_id)
+            .find(|s| s.id.eq_ignore_ascii_case(share_id) || s.name.eq_ignore_ascii_case(share_id))
             .cloned()
             .ok_or_else(|| err_resp(StorageErrorCode::NotFound, format!("unknown share: {share_id}")))
     }

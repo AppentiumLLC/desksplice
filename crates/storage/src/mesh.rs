@@ -82,8 +82,15 @@ struct PeerCache {
 }
 
 impl PeerCache {
+    fn key(share: &str, path: &str) -> (String, String) {
+        (
+            share.to_ascii_lowercase(),
+            path.trim_matches('/').to_ascii_lowercase(),
+        )
+    }
+
     fn get_attr(&self, share: &str, path: &str) -> Option<Option<StorageAttr>> {
-        let entry = self.attrs.get(&(share.to_string(), path.to_string()))?;
+        let entry = self.attrs.get(&Self::key(share, path))?;
         if Instant::now() <= entry.expires_at {
             Some(entry.attr.clone())
         } else {
@@ -97,7 +104,7 @@ impl PeerCache {
             self.attrs.retain(|_, v| v.expires_at > now);
         }
         self.attrs.insert(
-            (share.to_string(), path.to_string()),
+            Self::key(share, path),
             CachedAttr {
                 attr,
                 expires_at: Instant::now() + ATTR_TTL,
@@ -106,7 +113,7 @@ impl PeerCache {
     }
 
     fn get_dir(&self, share: &str, path: &str) -> Option<Vec<StorageDirEntry>> {
-        let entry = self.dirs.get(&(share.to_string(), path.to_string()))?;
+        let entry = self.dirs.get(&Self::key(share, path))?;
         if Instant::now() <= entry.expires_at {
             Some(entry.entries.clone())
         } else {
@@ -120,14 +127,15 @@ impl PeerCache {
             self.dirs.retain(|_, v| v.expires_at > now);
         }
         let now = Instant::now();
+        let norm_parent = path.trim_matches('/');
         for entry in &entries {
-            let child_path = if path.is_empty() {
+            let child_path = if norm_parent.is_empty() {
                 entry.name.clone()
             } else {
-                format!("{path}/{}", entry.name)
+                format!("{norm_parent}/{}", entry.name)
             };
             self.attrs.insert(
-                (share.to_string(), child_path),
+                Self::key(share, &child_path),
                 CachedAttr {
                     attr: Some(entry.attr.clone()),
                     expires_at: now + ATTR_TTL,
@@ -135,7 +143,7 @@ impl PeerCache {
             );
         }
         self.dirs.insert(
-            (share.to_string(), path.to_string()),
+            Self::key(share, norm_parent),
             CachedDir {
                 entries,
                 expires_at: now + DIR_TTL,
@@ -144,7 +152,7 @@ impl PeerCache {
     }
 
     fn get_file(&mut self, share: &str, path: &str) -> Option<Arc<Vec<u8>>> {
-        let entry = self.files.get_mut(&(share.to_string(), path.to_string()))?;
+        let entry = self.files.get_mut(&Self::key(share, path))?;
         entry.last_used = Instant::now();
         Some(entry.bytes.clone())
     }
@@ -153,7 +161,7 @@ impl PeerCache {
         if data.len() > SMALL_FILE_MAX_BYTES {
             return;
         }
-        let key = (share.to_string(), path.to_string());
+        let key = Self::key(share, path);
         if let Some(old) = self.files.remove(&key) {
             self.file_bytes_total = self.file_bytes_total.saturating_sub(old.bytes.len());
         }
@@ -181,16 +189,17 @@ impl PeerCache {
     }
 
     fn invalidate(&mut self, share: &str, path: &str) {
-        let norm = path.trim_matches('/');
-        let key = (share.to_string(), norm.to_string());
+        let share_key = share.to_ascii_lowercase();
+        let norm = path.trim_matches('/').to_ascii_lowercase();
+        let key = (share_key.clone(), norm.clone());
         self.attrs.remove(&key);
         self.dirs.remove(&key);
         if let Some(removed) = self.files.remove(&key) {
             self.file_bytes_total = self.file_bytes_total.saturating_sub(removed.bytes.len());
         }
         // Invalidate parent directory listing so newly added/removed files appear immediately.
-        let parent = parent_path(norm);
-        let parent_key = (share.to_string(), parent.to_string());
+        let parent = parent_path(&norm).to_string();
+        let parent_key = (share_key.clone(), parent);
         self.dirs.remove(&parent_key);
         self.attrs.remove(&parent_key);
 
@@ -198,12 +207,12 @@ impl PeerCache {
         if !norm.is_empty() {
             let prefix = format!("{norm}/");
             self.attrs
-                .retain(|(s, p), _| !(s == share && p.starts_with(&prefix)));
+                .retain(|(s, p), _| !(s == &share_key && p.starts_with(&prefix)));
             self.dirs
-                .retain(|(s, p), _| !(s == share && p.starts_with(&prefix)));
+                .retain(|(s, p), _| !(s == &share_key && p.starts_with(&prefix)));
             let mut removed_bytes = 0usize;
             self.files.retain(|(s, p), v| {
-                if s == share && p.starts_with(&prefix) {
+                if s == &share_key && p.starts_with(&prefix) {
                     removed_bytes += v.bytes.len();
                     false
                 } else {
@@ -251,52 +260,64 @@ impl StorageMesh {
 
     pub fn attach_peer(&self, peer_name: String, channel: InputChannel, shares: Vec<ShareInfo>) {
         let clean = sanitize_segment(&peer_name);
+        let key = clean.to_ascii_lowercase();
+        let needs_fetch = shares.is_empty();
         info!(
             "storage mesh attached peer '{}' with {} share(s)",
             clean,
             shares.len()
         );
         self.peers.write().unwrap().insert(
-            clean.clone(),
+            key,
             ConnectedPeer {
-                peer_name: clean,
-                channel,
+                peer_name: clean.clone(),
+                channel: channel.clone(),
                 shares,
                 cache: PeerCache::default(),
             },
         );
+        if needs_fetch && tokio::runtime::Handle::try_current().is_ok() {
+            let mesh = self.clone();
+            tokio::spawn(async move {
+                if let Ok(StorageResponse::Shares(list)) =
+                    channel.storage_rpc(&StorageRequest::ListShares).await
+                {
+                    mesh.update_peer_shares(&clean, list);
+                }
+            });
+        }
     }
 
     pub fn update_peer_shares(&self, peer_name: &str, shares: Vec<ShareInfo>) {
-        let clean = sanitize_segment(peer_name);
-        if let Some(peer) = self.peers.write().unwrap().get_mut(&clean) {
+        let key = sanitize_segment(peer_name).to_ascii_lowercase();
+        if let Some(peer) = self.peers.write().unwrap().get_mut(&key) {
             peer.shares = shares;
             peer.cache.clear();
         }
     }
 
     pub fn apply_event(&self, peer_name: &str, event: StorageEvent) {
-        let clean = sanitize_segment(peer_name);
+        let key = sanitize_segment(peer_name).to_ascii_lowercase();
         let mut guard = self.peers.write().unwrap();
-        let Some(peer) = guard.get_mut(&clean) else {
+        let Some(peer) = guard.get_mut(&key) else {
             return;
         };
         match event {
             StorageEvent::SharesUpdated(shares) => {
-                debug!("peer '{}' updated shares ({} total)", clean, shares.len());
+                debug!("peer '{}' updated shares ({} total)", peer.peer_name, shares.len());
                 peer.shares = shares;
                 peer.cache.clear();
             }
             StorageEvent::Invalidated { share, path } => {
-                peer.cache.invalidate(&share, &path);
+                peer.cache.invalidate(&share.to_ascii_lowercase(), &path);
             }
         }
     }
 
     pub fn detach_peer(&self, peer_name: &str) {
-        let clean = sanitize_segment(peer_name);
-        if self.peers.write().unwrap().remove(&clean).is_some() {
-            info!("storage mesh detached peer '{}'", clean);
+        let key = sanitize_segment(peer_name).to_ascii_lowercase();
+        if let Some(removed) = self.peers.write().unwrap().remove(&key) {
+            info!("storage mesh detached peer '{}'", removed.peer_name);
         }
     }
 
@@ -314,10 +335,11 @@ impl StorageMesh {
     }
 
     fn peer_channel(&self, peer_name: &str) -> Result<InputChannel, VfsError> {
+        let key = peer_name.to_ascii_lowercase();
         self.peers
             .read()
             .unwrap()
-            .get(peer_name)
+            .get(&key)
             .map(|p| p.channel.clone())
             .ok_or_else(|| VfsError::NotFound(format!("peer '{peer_name}' is offline")))
     }
@@ -337,7 +359,8 @@ impl StorageMesh {
         match parse_mesh_path(clean) {
             ResolvedPath::Root => Ok(virtual_dir_attr()),
             ResolvedPath::Peer(peer) => {
-                let exists = self.peers.read().unwrap().contains_key(peer);
+                let key = peer.to_ascii_lowercase();
+                let exists = self.peers.read().unwrap().contains_key(&key);
                 if exists {
                     Ok(virtual_dir_attr())
                 } else {
@@ -345,12 +368,18 @@ impl StorageMesh {
                 }
             }
             ResolvedPath::Share { peer, share, rel } => {
+                let peer_key = peer.to_ascii_lowercase();
+                let share_key = share.to_ascii_lowercase();
                 if rel.is_empty() {
                     let guard = self.peers.read().unwrap();
-                    let Some(p) = guard.get(peer) else {
+                    let Some(p) = guard.get(&peer_key) else {
                         return Err(VfsError::NotFound(peer.to_string()));
                     };
-                    if let Some(s) = p.shares.iter().find(|s| s.id == share || s.name == share) {
+                    if let Some(s) = p
+                        .shares
+                        .iter()
+                        .find(|s| s.id.eq_ignore_ascii_case(share) || s.name.eq_ignore_ascii_case(share))
+                    {
                         let mut attr = virtual_dir_attr();
                         attr.readonly = s.read_only;
                         return Ok(attr);
@@ -362,8 +391,8 @@ impl StorageMesh {
                     .peers
                     .read()
                     .unwrap()
-                    .get(peer)
-                    .and_then(|p| p.cache.get_attr(share, rel))
+                    .get(&peer_key)
+                    .and_then(|p| p.cache.get_attr(&share_key, rel))
                 {
                     return cached.ok_or_else(|| VfsError::NotFound(clean.to_string()));
                 }
@@ -379,8 +408,8 @@ impl StorageMesh {
                     .await?;
                 match resp {
                     StorageResponse::Attr(attr) => {
-                        if let Some(p) = self.peers.write().unwrap().get_mut(peer) {
-                            p.cache.put_attr(share, rel, Some(attr.clone()));
+                        if let Some(p) = self.peers.write().unwrap().get_mut(&peer_key) {
+                            p.cache.put_attr(&share_key, rel, Some(attr.clone()));
                         }
                         Ok(attr)
                     }
@@ -388,8 +417,8 @@ impl StorageMesh {
                         code: StorageErrorCode::NotFound,
                         message,
                     } => {
-                        if let Some(p) = self.peers.write().unwrap().get_mut(peer) {
-                            p.cache.put_attr(share, rel, None);
+                        if let Some(p) = self.peers.write().unwrap().get_mut(&peer_key) {
+                            p.cache.put_attr(&share_key, rel, None);
                         }
                         Err(VfsError::NotFound(message))
                     }
@@ -416,8 +445,9 @@ impl StorageMesh {
                 Ok(entries)
             }
             ResolvedPath::Peer(peer) => {
+                let key = peer.to_ascii_lowercase();
                 let guard = self.peers.read().unwrap();
-                let Some(p) = guard.get(peer) else {
+                let Some(p) = guard.get(&key) else {
                     return Err(VfsError::NotFound(peer.to_string()));
                 };
                 let mut entries: Vec<_> = p
@@ -436,12 +466,14 @@ impl StorageMesh {
                 Ok(entries)
             }
             ResolvedPath::Share { peer, share, rel } => {
+                let peer_key = peer.to_ascii_lowercase();
+                let share_key = share.to_ascii_lowercase();
                 if let Some(cached) = self
                     .peers
                     .read()
                     .unwrap()
-                    .get(peer)
-                    .and_then(|p| p.cache.get_dir(share, rel))
+                    .get(&peer_key)
+                    .and_then(|p| p.cache.get_dir(&share_key, rel))
                 {
                     return Ok(cached);
                 }
@@ -457,8 +489,8 @@ impl StorageMesh {
                     .await?;
                 match resp {
                     StorageResponse::DirEntries(entries) => {
-                        if let Some(p) = self.peers.write().unwrap().get_mut(peer) {
-                            p.cache.put_dir(share, rel, entries.clone());
+                        if let Some(p) = self.peers.write().unwrap().get_mut(&peer_key) {
+                            p.cache.put_dir(&share_key, rel, entries.clone());
                         }
                         Ok(entries)
                     }
@@ -478,13 +510,16 @@ impl StorageMesh {
             return Err(VfsError::IsDirectory(clean.to_string()));
         }
 
+        let peer_key = peer.to_ascii_lowercase();
+        let share_key = share.to_ascii_lowercase();
+
         // Fast path: serve from small-file RAM cache if present.
         if let Some(cached) = self
             .peers
             .write()
             .unwrap()
-            .get_mut(peer)
-            .and_then(|p| p.cache.get_file(share, rel))
+            .get_mut(&peer_key)
+            .and_then(|p| p.cache.get_file(&share_key, rel))
         {
             let start = (offset as usize).min(cached.len());
             let end = start.saturating_add(len as usize).min(cached.len());
@@ -507,8 +542,8 @@ impl StorageMesh {
         match resp {
             StorageResponse::Data { data, eof } => {
                 if offset == 0 && eof && data.len() <= SMALL_FILE_MAX_BYTES {
-                    if let Some(p) = self.peers.write().unwrap().get_mut(peer) {
-                        p.cache.put_file(share, rel, data.clone());
+                    if let Some(p) = self.peers.write().unwrap().get_mut(&peer_key) {
+                        p.cache.put_file(&share_key, rel, data.clone());
                     }
                 }
                 Ok((data, eof))
@@ -604,10 +639,11 @@ impl StorageMesh {
             }
         }
 
-        if let Some(p) = self.peers.write().unwrap().get_mut(peer) {
-            p.cache.invalidate(share, rel);
+        if let Some(p) = self.peers.write().unwrap().get_mut(&peer.to_ascii_lowercase()) {
+            let sk = share.to_ascii_lowercase();
+            p.cache.invalidate(&sk, rel);
             if let Some(attr) = &last_attr {
-                p.cache.put_attr(share, rel, Some(attr.clone()));
+                p.cache.put_attr(&sk, rel, Some(attr.clone()));
             }
         }
         Ok((
@@ -633,9 +669,10 @@ impl StorageMesh {
             .await?;
         match resp {
             StorageResponse::Attr(attr) => {
-                if let Some(p) = self.peers.write().unwrap().get_mut(peer) {
-                    p.cache.invalidate(share, rel);
-                    p.cache.put_attr(share, rel, Some(attr.clone()));
+                if let Some(p) = self.peers.write().unwrap().get_mut(&peer.to_ascii_lowercase()) {
+                    let sk = share.to_ascii_lowercase();
+                    p.cache.invalidate(&sk, rel);
+                    p.cache.put_attr(&sk, rel, Some(attr.clone()));
                 }
                 Ok(attr)
             }
@@ -660,9 +697,10 @@ impl StorageMesh {
             .await?;
         match resp {
             StorageResponse::Attr(attr) => {
-                if let Some(p) = self.peers.write().unwrap().get_mut(peer) {
-                    p.cache.invalidate(share, rel);
-                    p.cache.put_attr(share, rel, Some(attr.clone()));
+                if let Some(p) = self.peers.write().unwrap().get_mut(&peer.to_ascii_lowercase()) {
+                    let sk = share.to_ascii_lowercase();
+                    p.cache.invalidate(&sk, rel);
+                    p.cache.put_attr(&sk, rel, Some(attr.clone()));
                 }
                 Ok(attr)
             }
@@ -688,8 +726,8 @@ impl StorageMesh {
             .await?;
         match resp {
             StorageResponse::Ok => {
-                if let Some(p) = self.peers.write().unwrap().get_mut(peer) {
-                    p.cache.invalidate(share, rel);
+                if let Some(p) = self.peers.write().unwrap().get_mut(&peer.to_ascii_lowercase()) {
+                    p.cache.invalidate(&share.to_ascii_lowercase(), rel);
                 }
                 Ok(())
             }
@@ -716,7 +754,7 @@ impl StorageMesh {
         else {
             return Err(VfsError::ReadOnly("cannot rename mesh root or peer".into()));
         };
-        if p1 != p2 || s1 != s2 {
+        if !p1.eq_ignore_ascii_case(p2) || !s1.eq_ignore_ascii_case(s2) {
             return Err(VfsError::PermissionDenied(
                 "cross-share rename is not supported directly".into(),
             ));
@@ -734,9 +772,10 @@ impl StorageMesh {
             .await?;
         match resp {
             StorageResponse::Ok => {
-                if let Some(p) = self.peers.write().unwrap().get_mut(p1) {
-                    p.cache.invalidate(s1, r1);
-                    p.cache.invalidate(s1, r2);
+                if let Some(p) = self.peers.write().unwrap().get_mut(&p1.to_ascii_lowercase()) {
+                    let sk = s1.to_ascii_lowercase();
+                    p.cache.invalidate(&sk, r1);
+                    p.cache.invalidate(&sk, r2);
                 }
                 Ok(())
             }
@@ -762,9 +801,10 @@ impl StorageMesh {
             .await?;
         match resp {
             StorageResponse::Attr(attr) => {
-                if let Some(p) = self.peers.write().unwrap().get_mut(peer) {
-                    p.cache.invalidate(share, rel);
-                    p.cache.put_attr(share, rel, Some(attr.clone()));
+                if let Some(p) = self.peers.write().unwrap().get_mut(&peer.to_ascii_lowercase()) {
+                    let sk = share.to_ascii_lowercase();
+                    p.cache.invalidate(&sk, rel);
+                    p.cache.put_attr(&sk, rel, Some(attr.clone()));
                 }
                 Ok(attr)
             }
@@ -790,8 +830,8 @@ impl StorageMesh {
             .await?;
         match resp {
             StorageResponse::Attr(attr) => {
-                if let Some(p) = self.peers.write().unwrap().get_mut(peer) {
-                    p.cache.put_attr(share, rel, Some(attr.clone()));
+                if let Some(p) = self.peers.write().unwrap().get_mut(&peer.to_ascii_lowercase()) {
+                    p.cache.put_attr(&share.to_ascii_lowercase(), rel, Some(attr.clone()));
                 }
                 Ok(attr)
             }
