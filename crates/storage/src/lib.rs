@@ -3,6 +3,8 @@ pub mod mesh;
 pub mod mount;
 pub mod nfs;
 pub mod webdav;
+#[cfg(target_os = "windows")]
+pub mod winfsp_fs;
 
 pub use host::{ShareConfig, StorageHost};
 pub use mesh::{RemotePeerShares, StorageMesh, VfsError};

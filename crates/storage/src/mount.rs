@@ -3,6 +3,8 @@ use crate::mesh::StorageMesh;
 use crate::nfs::NfsServer;
 #[allow(unused_imports)]
 use crate::webdav::WebDavServer;
+#[cfg(target_os = "windows")]
+use crate::winfsp_fs::WinFspMount;
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_os = "windows"))]
 use std::path::PathBuf;
@@ -33,6 +35,8 @@ pub struct MountStatus {
 enum LocalBackend {
     WebDav(WebDavServer),
     Nfs(NfsServer),
+    #[cfg(target_os = "windows")]
+    WinFsp(WinFspMount),
 }
 
 pub struct MountHandle {
@@ -66,10 +70,15 @@ impl MountHandle {
         }
         #[cfg(target_os = "windows")]
         {
-            let drive = self.status.mount_point.trim_end_matches('\\');
-            let _ = win_cmd("net")
-                .args(["use", drive, "/delete", "/y"])
-                .output();
+            match &mut self.backend {
+                LocalBackend::WinFsp(w) => w.stop(),
+                _ => {
+                    let drive = self.status.mount_point.trim_end_matches('\\');
+                    let _ = win_cmd("net")
+                        .args(["use", drive, "/delete", "/y"])
+                        .output();
+                }
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -95,10 +104,37 @@ impl MountHandle {
 
     #[cfg(target_os = "windows")]
     async fn mount_windows(mesh: StorageMesh, preferred_mount: Option<String>) -> Self {
+        let drive = pick_windows_drive_letter(preferred_mount.as_deref());
+        let drive_root = format!("{drive}\\");
+
+        // Clear any stale WebDAV mapping on the target letter before trying WinFsp.
+        let _ = win_cmd("net")
+            .args(["use", &drive, "/delete", "/y"])
+            .output();
+
+        // Preferred path: WinFsp native NTFS disk (full fs.watch, Antigravity/VS Code/Git/Flutter support).
+        let rt = tokio::runtime::Handle::current();
+        match WinFspMount::start(mesh.clone(), &drive, rt) {
+            Ok(winfsp_mount) => {
+                return Self {
+                    backend: LocalBackend::WinFsp(winfsp_mount),
+                    status: MountStatus {
+                        mounted: true,
+                        mount_point: drive_root,
+                        protocol: "WinFsp (NTFS)".into(),
+                        local_url: String::new(),
+                        error: None,
+                    },
+                };
+            }
+            Err(err) => {
+                warn!("WinFsp unavailable ({err}); falling back to built-in WebDAV mount");
+            }
+        }
+
         let server = match WebDavServer::start(mesh).await {
             Ok(s) => s,
             Err(err) => {
-                // Fallback dummy status if loopback bind fails
                 let dummy = WebDavServer::start(StorageMesh::new()).await.unwrap();
                 return Self {
                     backend: LocalBackend::WebDav(dummy),
@@ -115,8 +151,6 @@ impl MountHandle {
         let url = server.url();
         let port = server.addr().port();
         let unc_target = format!(r"\\127.0.0.1@{port}\DavWWWRoot");
-        let drive = pick_windows_drive_letter(preferred_mount.as_deref());
-        let drive_root = format!("{drive}\\");
 
         // Using the UNC WebDAV form (\\127.0.0.1@port\DavWWWRoot) triggers the Windows
         // WebClient service automatically even when it is Stopped/Manual without Admin rights.

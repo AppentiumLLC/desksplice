@@ -38,6 +38,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install WinFsp SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install winfsp -y --no-progress
+
       - name: Run workspace tests
         run: cargo test --workspace
 
