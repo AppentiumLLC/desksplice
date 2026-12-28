@@ -229,6 +229,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 auto_connect: false,
                 swap_cmd_ctrl: true,
                 reverse_scroll: false,
+                allow_elevated: false,
             });
             cfg.save()?;
             info!("saved trusted peer '{name}' ({addr}) to {}", AppConfig::path().display());

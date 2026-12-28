@@ -9,6 +9,7 @@ use desksplice_platform::{
     virtual_desktop_bounds,
 };
 use desksplice_protocol::{ControlMessage, DisplayRect, InputEvent, OsKind, PeerInfo, ScreenEdge};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -143,6 +144,7 @@ async fn run_session_inner(
 
     let mut controlling_remote = false;
     let remote_cursor: Arc<Mutex<Option<(i32, i32, ScreenEdge)>>> = Arc::new(Mutex::new(None));
+    let allow_elevated = Arc::new(AtomicBool::new(false));
     let mut stream_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut clip_tick = tokio::time::interval(Duration::from_millis(CLIPBOARD_POLL_MS));
     let (leave_tx, mut leave_rx) = mpsc::unbounded_channel::<()>();
@@ -150,6 +152,7 @@ async fn run_session_inner(
     // Dedicated input injection task so clipboard polling and control messages never add keyboard/mouse lag.
     let input_recv_ch = input.clone();
     let input_remote_cursor = remote_cursor.clone();
+    let input_allow_elevated = allow_elevated.clone();
     let input_task = tokio::spawn(async move {
         let mut injector = match SystemInputInjector::new() {
             Ok(inj) => Some(inj),
@@ -159,10 +162,11 @@ async fn run_session_inner(
             }
         };
         while let Ok(ev) = input_recv_ch.recv().await {
-            if let Some(inj) = injector.as_mut()
-                && let Err(err) = inj.inject(ev.clone())
-            {
-                warn!("input injection failed: {err}");
+            if let Some(inj) = injector.as_mut() {
+                inj.set_allow_elevated(input_allow_elevated.load(Ordering::SeqCst));
+                if let Err(err) = inj.inject(ev.clone()) {
+                    warn!("input injection failed: {err}");
+                }
             }
             if let InputEvent::MouseMove { dx, dy } = ev {
                 let bounds = virtual_desktop_bounds();
@@ -286,6 +290,7 @@ async fn run_session_inner(
                         let bounds = virtual_desktop_bounds();
                         let (x, y) = entry_point(bounds, edge, normalized_pos);
                         if let Ok(mut inj) = SystemInputInjector::new() {
+                            inj.set_allow_elevated(allow_elevated.load(Ordering::SeqCst));
                             let _ = inj.inject(InputEvent::MouseMoveAbs { x, y });
                         }
                         *remote_cursor.lock().unwrap() = Some((x, y, edge));
@@ -385,6 +390,13 @@ async fn run_session_inner(
                         if let Some(tx) = &events_tx {
                             let _ = tx.send(HostSessionEvent::StreamingChanged(false));
                         }
+                    }
+                    ControlMessage::SetElevatedControl(allow) => {
+                        allow_elevated.store(allow, Ordering::SeqCst);
+                        info!(
+                            "remote elevated/UAC control {}",
+                            if allow { "enabled" } else { "disabled" }
+                        );
                     }
                     ControlMessage::MonitorList(_) | ControlMessage::WindowList(_) => {}
                     ControlMessage::Ping(seq) => {

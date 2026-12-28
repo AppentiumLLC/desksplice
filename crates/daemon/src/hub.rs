@@ -32,11 +32,16 @@ enum HubCommand {
         session: PeerSession,
         swap_cmd_ctrl: bool,
         reverse_scroll: bool,
+        allow_elevated: bool,
     },
     UpdateOptions {
         edge: ScreenEdge,
         swap_cmd_ctrl: bool,
         reverse_scroll: bool,
+    },
+    SetElevatedControl {
+        edge: ScreenEdge,
+        allow: bool,
     },
     Detach {
         edge: ScreenEdge,
@@ -88,6 +93,7 @@ impl HubController {
         session: PeerSession,
         swap_cmd_ctrl: bool,
         reverse_scroll: bool,
+        allow_elevated: bool,
     ) {
         let _ = self.cmd_tx.send(HubCommand::Attach {
             edge,
@@ -95,7 +101,14 @@ impl HubController {
             session,
             swap_cmd_ctrl,
             reverse_scroll,
+            allow_elevated,
         });
+    }
+
+    pub fn set_allow_elevated(&self, edge: ScreenEdge, allow: bool) {
+        let _ = self
+            .cmd_tx
+            .send(HubCommand::SetElevatedControl { edge, allow });
     }
 
     pub fn update_peer_options(
@@ -255,6 +268,7 @@ async fn run_hub_loop(
                         session,
                         swap_cmd_ctrl,
                         reverse_scroll,
+                        allow_elevated,
                     } => {
                         if let Some(old) = peers.remove(&edge) {
                             old.reader_task.abort();
@@ -262,6 +276,7 @@ async fn run_hub_loop(
                         let (mut control, input) = session.split();
                         let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<ControlMessage>();
                         let _ = peer_tx.send(ControlMessage::Hello(local_info.clone()));
+                        let _ = peer_tx.send(ControlMessage::SetElevatedControl(allow_elevated));
                         let hub_tx = cmd_tx.clone();
 
                         let reader_task = tokio::spawn(async move {
@@ -304,6 +319,11 @@ async fn run_hub_loop(
                         if let Some(peer) = peers.get_mut(&edge) {
                             peer.swap_cmd_ctrl = swap_cmd_ctrl;
                             peer.reverse_scroll = reverse_scroll;
+                        }
+                    }
+                    HubCommand::SetElevatedControl { edge, allow } => {
+                        if let Some(peer) = peers.get(&edge) {
+                            let _ = peer.control_tx.send(ControlMessage::SetElevatedControl(allow));
                         }
                     }
                     HubCommand::Detach { edge } | HubCommand::PeerDisconnected { edge } => {

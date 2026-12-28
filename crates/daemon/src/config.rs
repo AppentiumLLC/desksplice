@@ -28,6 +28,8 @@ pub struct TrustedPeer {
     pub swap_cmd_ctrl: bool,
     #[serde(default)]
     pub reverse_scroll: bool,
+    #[serde(default)]
+    pub allow_elevated: bool,
 }
 
 pub fn encode_invite(name: &str, addr: SocketAddr, fingerprint: &str) -> String {
@@ -178,6 +180,7 @@ mod tests {
             auto_connect: true,
             swap_cmd_ctrl: true,
             reverse_scroll: true,
+            allow_elevated: true,
         });
         cfg.stream_fps = 60;
         cfg.stream_quality = 88;
@@ -206,6 +209,7 @@ mod tests {
             auto_connect: false,
             swap_cmd_ctrl: true,
             reverse_scroll: false,
+            allow_elevated: false,
         });
         cfg.upsert_peer(TrustedPeer {
             name: "macbook".into(),
@@ -215,6 +219,7 @@ mod tests {
             auto_connect: true,
             swap_cmd_ctrl: true,
             reverse_scroll: false,
+            allow_elevated: false,
         });
         assert_eq!(cfg.peers.len(), 1);
         assert_eq!(cfg.peers[0].name, "macbook");
@@ -229,6 +234,7 @@ mod tests {
             auto_connect: true,
             swap_cmd_ctrl: true,
             reverse_scroll: true,
+            allow_elevated: false,
         });
         assert_eq!(cfg.peers.len(), 1);
         assert_eq!(cfg.peers[0].edge, ScreenEdge::Left);

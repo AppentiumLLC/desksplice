@@ -4,7 +4,9 @@ use desksplice_daemon::config::{AppConfig, TrustedPeer, decode_invite, encode_in
 use desksplice_daemon::hub::HubController;
 use desksplice_daemon::session::{HostSessionEvent, run_host_session_with_events};
 use desksplice_net::{DeviceIdentity, LanDiscovery, QuicClient, QuicServer, local_lan_ip};
-use desksplice_platform::{PermissionStatus, check_permissions, primary_display};
+use desksplice_platform::{
+    PermissionStatus, check_permissions, is_running_elevated, primary_display,
+};
 use desksplice_protocol::{
     ControlMessage, DeviceId, MonitorInfo, OsKind, PeerInfo, ScreenEdge, WindowInfo,
 };
@@ -46,6 +48,7 @@ struct LocalStatus {
     fingerprint: String,
     invite_uri: String,
     host_running: bool,
+    is_elevated: bool,
     stream_fps: u8,
     stream_quality: u8,
     permissions: PermissionStatus,
@@ -200,6 +203,7 @@ fn get_status(state: State<'_, AppState>) -> LocalStatus {
         fingerprint: state.fingerprint.clone(),
         invite_uri,
         host_running: *state.host_running.lock().unwrap(),
+        is_elevated: is_running_elevated(),
         stream_fps: cfg.stream_fps,
         stream_quality: cfg.stream_quality,
         permissions: check_permissions(),
@@ -207,6 +211,18 @@ fn get_status(state: State<'_, AppState>) -> LocalStatus {
         peer_latencies: state.hub.peer_latencies(),
         incoming_clients,
     }
+}
+
+#[tauri::command]
+fn relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
+    desksplice_platform::relaunch_as_admin().map_err(|e| e.to_string())?;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_peer_elevated(state: State<'_, AppState>, edge: ScreenEdge, allow: bool) {
+    state.hub.set_allow_elevated(edge, allow);
 }
 
 #[tauri::command]
@@ -274,6 +290,7 @@ async fn add_from_invite(
         auto_connect: true,
         swap_cmd_ctrl: true,
         reverse_scroll: false,
+        allow_elevated: false,
     };
     let mut cfg = AppConfig::load();
     cfg.upsert_peer(peer.clone());
@@ -290,6 +307,7 @@ async fn add_from_invite(
             session,
             peer.swap_cmd_ctrl,
             peer.reverse_scroll,
+            peer.allow_elevated,
         );
     }
     Ok(peer)
@@ -372,12 +390,14 @@ async fn connect_peer(
     fingerprint: Option<String>,
     swap_cmd_ctrl: Option<bool>,
     reverse_scroll: Option<bool>,
+    allow_elevated: Option<bool>,
 ) -> Result<(), String> {
     let socket: SocketAddr = addr.parse().map_err(|e| format!("invalid address: {e}"))?;
     let fp = resolve_fingerprint(socket, fingerprint);
     let saved = AppConfig::load().find_by_addr(socket).cloned();
     let swap = swap_cmd_ctrl.unwrap_or_else(|| saved.as_ref().map(|p| p.swap_cmd_ctrl).unwrap_or(true));
     let rev_scroll = reverse_scroll.unwrap_or_else(|| saved.as_ref().map(|p| p.reverse_scroll).unwrap_or(false));
+    let elevated = allow_elevated.unwrap_or_else(|| saved.as_ref().map(|p| p.allow_elevated).unwrap_or(false));
     let session = QuicClient::connect(socket, fp)
         .await
         .map_err(|e| format!("connection failed: {e}"))?;
@@ -385,7 +405,7 @@ async fn connect_peer(
         AppConfig::save_observed_fingerprint(socket, observed_fp);
     }
 
-    state.hub.attach(edge, addr, session, swap, rev_scroll);
+    state.hub.attach(edge, addr, session, swap, rev_scroll, elevated);
     Ok(())
 }
 
@@ -724,6 +744,7 @@ fn main() {
                         session,
                         peer.swap_cmd_ctrl,
                         peer.reverse_scroll,
+                        peer.allow_elevated,
                     );
                 }
             }
@@ -774,6 +795,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            relaunch_as_admin,
+            set_peer_elevated,
             save_stream_settings,
             disconnect_incoming,
             get_peer_thumbnails,

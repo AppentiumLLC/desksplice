@@ -81,6 +81,30 @@ pub fn check_permissions() -> PermissionStatus {
     }
 }
 
+pub fn is_running_elevated() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_running_elevated()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+pub fn relaunch_as_admin() -> Result<(), PlatformError> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::relaunch_as_admin()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(PlatformError::Capture(
+            "elevation is only supported on Windows".into(),
+        ))
+    }
+}
+
 pub fn primary_display() -> DisplayRect {
     #[cfg(target_os = "macos")]
     {
@@ -228,16 +252,37 @@ impl SystemClipboard {
 
 pub struct SystemInputInjector {
     enigo: Enigo,
+    #[cfg(target_os = "windows")]
+    allow_elevated: bool,
 }
 
 impl SystemInputInjector {
     pub fn new() -> Result<Self, PlatformError> {
         Ok(Self {
             enigo: Enigo::new(&Settings::default())?,
+            #[cfg(target_os = "windows")]
+            allow_elevated: false,
         })
     }
 
+    pub fn set_allow_elevated(&mut self, allow: bool) {
+        #[cfg(target_os = "windows")]
+        {
+            self.allow_elevated = allow;
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = allow;
+    }
+
     pub fn inject(&mut self, event: InputEvent) -> Result<(), PlatformError> {
+        #[cfg(target_os = "windows")]
+        {
+            if self.allow_elevated {
+                windows::sync_input_desktop();
+            } else if windows::is_non_default_desktop() {
+                return Ok(());
+            }
+        }
         match event {
             InputEvent::MouseMove { dx, dy } => {
                 self.enigo.move_mouse(dx, dy, Coordinate::Rel)?;

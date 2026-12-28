@@ -165,6 +165,7 @@ pub enum ControlMessage {
     RequestThumbnail { max_width: u32 },
     Thumbnail { width: u32, height: u32, jpeg: Vec<u8> },
     StopStream,
+    SetElevatedControl(bool),
     Ping(u64),
     Pong(u64),
 }

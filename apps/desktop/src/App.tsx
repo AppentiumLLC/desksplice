@@ -27,6 +27,7 @@ interface LocalStatus {
   fingerprint: string;
   invite_uri: string;
   host_running: boolean;
+  is_elevated: boolean;
   stream_fps: number;
   stream_quality: number;
   permissions: PermissionStatus;
@@ -50,6 +51,7 @@ interface TrustedPeer {
   auto_connect: boolean;
   swap_cmd_ctrl: boolean;
   reverse_scroll: boolean;
+  allow_elevated: boolean;
 }
 
 interface RemoteMonitor {
@@ -184,6 +186,7 @@ export default function App() {
           auto_connect: false,
           swap_cmd_ctrl: true,
           reverse_scroll: false,
+          allow_elevated: false,
         },
       });
       setName("");
@@ -207,6 +210,7 @@ export default function App() {
           auto_connect: false,
           swap_cmd_ctrl: true,
           reverse_scroll: false,
+          allow_elevated: false,
         },
       });
       setSelectedPeer(lan.name);
@@ -246,6 +250,7 @@ export default function App() {
         fingerprint: peer.fingerprint || null,
         swapCmdCtrl: peer.swap_cmd_ctrl,
         reverseScroll: peer.reverse_scroll ?? false,
+        allowElevated: Boolean(peer.allow_elevated),
       });
       logEvent(`Connected to ${peer.name} — move cursor past ${peer.edge} edge`);
       await refresh();
@@ -370,6 +375,26 @@ export default function App() {
     await refresh();
   }
 
+  async function toggleAllowElevated(peer: TrustedPeer) {
+    const next = !peer.allow_elevated;
+    await invoke("save_trusted_peer", {
+      peer: { ...peer, allow_elevated: next },
+    });
+    if (local?.connected_edges?.[peer.edge] === peer.addr) {
+      await invoke("set_peer_elevated", { edge: peer.edge, allow: next });
+    }
+    logEvent(`${next ? "Enabled" : "Disabled"} Admin/UAC control for ${peer.name}`);
+    await refresh();
+  }
+
+  async function runAsAdmin() {
+    try {
+      await invoke("relaunch_as_admin");
+    } catch (err) {
+      logEvent(`Could not relaunch as Admin: ${err}`);
+    }
+  }
+
   async function updateStreamSettings(nextFps: number, nextQuality: number) {
     setFps(nextFps);
     setQuality(nextQuality);
@@ -407,6 +432,14 @@ export default function App() {
             {incomingClients.length > 0 && (
               <span className="pill active">{incomingClients.length} Incoming</span>
             )}
+            {local?.os === "Windows" &&
+              (local.is_elevated ? (
+                <span className="pill ok">Admin</span>
+              ) : (
+                <button className="secondary" onClick={runAsAdmin}>
+                  Run as Admin
+                </button>
+              ))}
           </div>
           <div className="meta">
             {local
@@ -632,6 +665,18 @@ export default function App() {
                         onChange={() => toggleReverseScroll(peer)}
                       />
                       Rev Scroll
+                    </label>
+                    <label
+                      className="auto-toggle"
+                      title="Allow remote control of Windows Admin/UAC prompts (requires Windows host running as Admin/Service; macOS blocks system password popups by OS design)"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={Boolean(peer.allow_elevated)}
+                        onChange={() => toggleAllowElevated(peer)}
+                      />
+                      Admin/UAC
                     </label>
                     <button className="secondary" onClick={() => removePeer(peer.name)}>
                       ×

@@ -1,10 +1,19 @@
 use crate::{CaptureEvent, CaptureHandle, PlatformError};
 use desksplice_protocol::{DisplayRect, InputEvent, KeyCode, MouseButton};
+use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_ACCESS_FLAGS, DF_ALLOWOTHERACCOUNTHOOK, OpenInputDesktop,
+    SetThreadDesktop,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 struct HookState {
@@ -15,6 +24,73 @@ struct HookState {
 }
 
 static HOOK_STATE: OnceLock<HookState> = OnceLock::new();
+
+pub fn is_running_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+pub fn relaunch_as_admin() -> Result<(), PlatformError> {
+    let exe = std::env::current_exe().map_err(|e| PlatformError::Capture(e.to_string()))?;
+    let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let op_w: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR::from_raw(op_w.as_ptr()),
+            PCWSTR::from_raw(exe_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        return Err(PlatformError::Capture(format!(
+            "ShellExecuteW(runas) failed with code {}",
+            result.0 as isize
+        )));
+    }
+    Ok(())
+}
+
+pub fn sync_input_desktop() {
+    unsafe {
+        if let Ok(desk) =
+            OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, false, DESKTOP_ACCESS_FLAGS(0x01FF))
+        {
+            let _ = SetThreadDesktop(desk);
+            let _ = CloseDesktop(desk);
+        }
+    }
+}
+
+pub fn is_non_default_desktop() -> bool {
+    unsafe {
+        match OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, false, DESKTOP_ACCESS_FLAGS(0x01FF)) {
+            Ok(desk) => {
+                let _ = CloseDesktop(desk);
+                false
+            }
+            Err(err) => err.code() == E_ACCESSDENIED,
+        }
+    }
+}
 
 pub fn primary_display() -> DisplayRect {
     let width = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1) as u32;
