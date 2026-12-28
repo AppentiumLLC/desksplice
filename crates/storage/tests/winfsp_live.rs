@@ -65,6 +65,27 @@ mod winfsp_live_tests {
         let mut mount = WinFspMount::start(mesh, &drive, tokio::runtime::Handle::current())
             .expect("WinFspMount::start failed");
 
+        // Verify Windows GetVolumePathNameW recognizes the mounted volume (no Error 1005).
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetVolumePathNameW(
+                lpszFileName: *const u16,
+                lpszVolumePathName: *mut u16,
+                cchBufferLength: u32,
+            ) -> i32;
+        }
+        let probe: Vec<u16> = format!("{drive}\\TestMac\\Storage\\README.txt\0")
+            .encode_utf16()
+            .collect();
+        let mut out_vol = vec![0u16; 260];
+        let ok = unsafe { GetVolumePathNameW(probe.as_ptr(), out_vol.as_mut_ptr(), 260) };
+        assert_ne!(
+            ok,
+            0,
+            "GetVolumePathNameW failed with OS error {:?}",
+            std::io::Error::last_os_error()
+        );
+
         // Verify root directory lists TestMac
         let root_entries: Vec<String> = std::fs::read_dir(format!("{drive}\\"))
             .expect("read_dir root failed")
