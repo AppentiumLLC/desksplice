@@ -375,19 +375,10 @@ export default function App() {
     }
   }
 
-  async function unmountStorage() {
-    try {
-      await invoke("unmount_storage");
-      logEvent("Unmounted DeskSplice drive");
-      await refresh();
-    } catch (err) {
-      logEvent(`Unmount failed: ${err}`);
-    }
-  }
-
   async function openMountedStorage(subpath?: string) {
     try {
       await invoke("open_mounted_storage", { subpath: subpath ?? null });
+      await refresh();
     } catch (err) {
       logEvent(`Open drive failed: ${err}`);
     }
@@ -902,32 +893,27 @@ export default function App() {
       <section className="card">
         <div className="title-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
           <div>
-            <h2>Storage Mesh (Native Disk Hub)</h2>
+            <h2>Shared Disks</h2>
             <div className="meta">
               {storage?.mount.mounted
-                ? `● Mounted natively at ${storage.mount.mount_point} (${storage.mount.protocol})`
+                ? `● Ready in ${local?.os === "MacOs" ? "Finder" : "File Explorer"} at ${storage.mount.mount_point}`
                 : storage?.mount.error
-                  ? `○ Not mounted: ${storage.mount.error}`
-                  : "○ Mounting native drive..."}
+                  ? `○ Drive paused — click Open Drive to mount (${storage.mount.error})`
+                  : "○ Preparing drive..."}
             </div>
           </div>
           <div className="peer-actions">
-            {storage?.mount.mounted ? (
-              <>
-                <button onClick={() => openMountedStorage()}>
-                  Open in {local?.os === "MacOs" ? "Finder" : "File Explorer"}
-                </button>
-                <button className="secondary" onClick={mountOrRemountStorage}>
-                  Remount
-                </button>
-                <button className="secondary" onClick={unmountStorage}>
-                  Unmount
-                </button>
-              </>
-            ) : (
-              <button onClick={mountOrRemountStorage}>Mount Native Drive</button>
-            )}
+            <button onClick={() => openMountedStorage()}>
+              {storage?.mount.mounted
+                ? `Open Drive (${storage.mount.mount_point.replace(/\\$/, "")})`
+                : `Open in ${local?.os === "MacOs" ? "Finder" : "File Explorer"}`}
+            </button>
             <button onClick={addStorageShare}>+ Share SSD / Folder</button>
+            {storage?.mount.mounted && (
+              <button className="secondary" onClick={mountOrRemountStorage}>
+                Reconnect Drive
+              </button>
+            )}
           </div>
         </div>
 
@@ -936,7 +922,7 @@ export default function App() {
             <h2 style={{ marginTop: 0 }}>Shared From This Device</h2>
             {!storage || storage.local_shares.length === 0 ? (
               <div className="meta">
-                No disks or folders shared yet. Click <strong>+ Share SSD / Folder</strong> to make a drive available to connected devices.
+                Click <strong>+ Share SSD / Folder</strong> to make any disk or folder on this device show up natively on connected devices.
               </div>
             ) : (
               storage.local_shares.map((s) => (
@@ -966,11 +952,11 @@ export default function App() {
           </div>
 
           <div>
-            <h2 style={{ marginTop: 0 }}>Available From Connected Devices</h2>
+            <h2 style={{ marginTop: 0 }}>Drives From Connected Devices</h2>
             {!storage || storage.remote_peers.length === 0 ? (
               <div className="meta">
-                Connect to another DeskSplice computer to see its shared SSDs and folders here and in{" "}
-                {local?.os === "MacOs" ? "Finder" : "File Explorer"}.
+                Connect to another computer above — its shared SSDs and folders will appear here and in{" "}
+                {local?.os === "MacOs" ? "Finder" : "File Explorer"} automatically.
               </div>
             ) : (
               storage.remote_peers.map((rp) => (
@@ -993,14 +979,11 @@ export default function App() {
                           <div className="meta">
                             <strong>{sh.name}</strong> · {sh.read_only ? "Read-Only" : "Read-Write"}
                           </div>
-                          {storage.mount.mounted && (
-                            <button
-                              className="secondary"
-                              onClick={() => openMountedStorage(`${rp.peer_name}/${sh.id}`)}
-                            >
-                              Open
-                            </button>
-                          )}
+                          <button
+                            onClick={() => openMountedStorage(`${rp.peer_name}/${sh.id}`)}
+                          >
+                            Open
+                          </button>
                         </div>
                       ))
                     )}

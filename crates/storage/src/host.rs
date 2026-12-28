@@ -339,6 +339,9 @@ impl StorageHost {
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
+            if is_os_volume_clutter(&name) {
+                continue;
+            }
             if let Ok(meta) = tokio::fs::symlink_metadata(entry.path()).await {
                 entries.push(StorageDirEntry {
                     name,
@@ -686,6 +689,20 @@ fn metadata_to_attr(meta: &std::fs::Metadata, share_read_only: bool) -> StorageA
         readonly,
         executable,
     }
+}
+
+fn is_os_volume_clutter(name: &str) -> bool {
+    matches!(
+        name,
+        ".Spotlight-V100"
+            | ".fseventsd"
+            | ".Trashes"
+            | ".DocumentRevisions-V100"
+            | ".TemporaryItems"
+            | ".VolumeIcon.icns"
+            | "$RECYCLE.BIN"
+            | "System Volume Information"
+    )
 }
 
 fn system_time_to_ms(t: SystemTime) -> u64 {

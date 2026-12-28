@@ -9,6 +9,17 @@ use std::path::PathBuf;
 use std::process::Command;
 use tracing::{info, warn};
 
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(target_os = "windows")]
+fn win_cmd(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MountStatus {
     pub mounted: bool,
@@ -56,7 +67,7 @@ impl MountHandle {
         #[cfg(target_os = "windows")]
         {
             let drive = self.status.mount_point.trim_end_matches('\\');
-            let _ = Command::new("net")
+            let _ = win_cmd("net")
                 .args(["use", drive, "/delete", "/y"])
                 .output();
         }
@@ -102,22 +113,50 @@ impl MountHandle {
             }
         };
         let url = server.url();
+        let port = server.addr().port();
+        let unc_target = format!(r"\\127.0.0.1@{port}\DavWWWRoot");
         let drive = pick_windows_drive_letter(preferred_mount.as_deref());
         let drive_root = format!("{drive}\\");
 
-        // Ensure WebClient service is awake (best-effort; ignores permission errors if already running).
-        let _ = Command::new("sc").args(["start", "WebClient"]).output();
-        let _ = Command::new("net")
+        // Using the UNC WebDAV form (\\127.0.0.1@port\DavWWWRoot) triggers the Windows
+        // WebClient service automatically even when it is Stopped/Manual without Admin rights.
+        let _ = win_cmd("net")
             .args(["use", &drive, "/delete", "/y"])
             .output();
 
-        let output = Command::new("net")
-            .args(["use", &drive, &url])
+        let mut output = win_cmd("net")
+            .args(["use", &drive, &unc_target])
             .output();
+
+        // If WebClient was cold-starting, retry once after a short pause.
+        let first_ok = output.as_ref().map(|o| o.status.success()).unwrap_or(false);
+        if !first_ok {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            output = win_cmd("net")
+                .args(["use", &drive, &unc_target])
+                .output();
+        }
 
         let (mounted, error) = match output {
             Ok(out) if out.status.success() => {
-                info!("mounted DeskSplice storage at {drive_root} -> {url}");
+                // Give the mounted drive a friendly label in File Explorer (per-user HKCU, no admin needed).
+                let reg_key = format!(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\##127.0.0.1@{port}#DavWWWRoot"
+                );
+                let _ = win_cmd("reg")
+                    .args([
+                        "add",
+                        &reg_key,
+                        "/v",
+                        "_LabelFromReg",
+                        "/t",
+                        "REG_SZ",
+                        "/d",
+                        "DeskSplice Storage",
+                        "/f",
+                    ])
+                    .output();
+                info!("mounted DeskSplice storage at {drive_root} -> {unc_target}");
                 (true, None)
             }
             Ok(out) => {
@@ -128,7 +167,7 @@ impl MountHandle {
                 (
                     false,
                     Some(format!(
-                        "Could not map {drive} automatically ({msg}). Ensure Windows 'WebClient' service is enabled, or open {url}."
+                        "Could not map {drive} automatically ({msg}). Click Mount Drive to retry."
                     )),
                 )
             }

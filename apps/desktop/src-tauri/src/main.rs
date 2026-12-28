@@ -719,18 +719,32 @@ fn unmount_storage(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_mounted_storage(
+async fn open_mounted_storage(
     state: State<'_, AppState>,
     subpath: Option<String>,
 ) -> Result<(), String> {
-    let mp = state
+    let existing_mp = state
         .mount_handle
         .lock()
         .unwrap()
         .as_ref()
+        .filter(|h| h.status().mounted)
         .map(|h| h.status().mount_point)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Storage mesh is not mounted yet".to_string())?;
+        .filter(|s| !s.is_empty());
+
+    let mp = match existing_mp {
+        Some(mp) => mp,
+        None => {
+            let status = remount_storage(state, None).await?;
+            if !status.mounted || status.mount_point.is_empty() {
+                return Err(status
+                    .error
+                    .unwrap_or_else(|| "Could not mount DeskSplice drive".to_string()));
+            }
+            status.mount_point
+        }
+    };
+
     let mut target = PathBuf::from(mp);
     if let Some(sub) = subpath {
         for seg in sub.split(['/', '\\']).filter(|s| !s.is_empty()) {
