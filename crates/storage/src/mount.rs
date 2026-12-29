@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(not(target_os = "windows"))]
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
+use tokio::process::Command as AsyncCommand;
 use tracing::{info, warn};
 
 #[cfg(target_os = "windows")]
@@ -19,6 +21,14 @@ fn win_cmd(program: &str) -> Command {
     use std::os::windows::process::CommandExt;
     let mut cmd = Command::new(program);
     cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(target_os = "windows")]
+fn win_cmd_async(program: &str) -> AsyncCommand {
+    let mut cmd = AsyncCommand::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.kill_on_drop(true);
     cmd
 }
 
@@ -108,9 +118,10 @@ impl MountHandle {
         let drive_root = format!("{drive}\\");
 
         // Clear any stale WebDAV mapping on the target letter before trying WinFsp.
-        let _ = win_cmd("net")
+        let _ = win_cmd_async("net")
             .args(["use", &drive, "/delete", "/y"])
-            .output();
+            .output()
+            .await;
 
         // Preferred path: WinFsp native NTFS disk (full fs.watch, Antigravity/VS Code/Git/Flutter support).
         let rt = tokio::runtime::Handle::current();
@@ -154,21 +165,30 @@ impl MountHandle {
 
         // Using the UNC WebDAV form (\\127.0.0.1@port\DavWWWRoot) triggers the Windows
         // WebClient service automatically even when it is Stopped/Manual without Admin rights.
-        let _ = win_cmd("net")
+        let _ = win_cmd_async("net")
             .args(["use", &drive, "/delete", "/y"])
-            .output();
+            .output()
+            .await;
 
-        let mut output = win_cmd("net")
-            .args(["use", &drive, &unc_target])
-            .output();
+        let mut output = tokio::time::timeout(
+            Duration::from_secs(15),
+            win_cmd_async("net").args(["use", &drive, &unc_target]).output(),
+        )
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "net use timed out"))
+        .and_then(|r| r);
 
         // If WebClient was cold-starting, retry once after a short pause.
         let first_ok = output.as_ref().map(|o| o.status.success()).unwrap_or(false);
         if !first_ok {
-            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-            output = win_cmd("net")
-                .args(["use", &drive, &unc_target])
-                .output();
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            output = tokio::time::timeout(
+                Duration::from_secs(15),
+                win_cmd_async("net").args(["use", &drive, &unc_target]).output(),
+            )
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "net use timed out"))
+            .and_then(|r| r);
         }
 
         let (mounted, error) = match output {
@@ -177,7 +197,7 @@ impl MountHandle {
                 let reg_key = format!(
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\##127.0.0.1@{port}#DavWWWRoot"
                 );
-                let _ = win_cmd("reg")
+                let _ = win_cmd_async("reg")
                     .args([
                         "add",
                         &reg_key,
@@ -189,7 +209,8 @@ impl MountHandle {
                         "DeskSplice Storage",
                         "/f",
                     ])
-                    .output();
+                    .output()
+                    .await;
                 info!("mounted DeskSplice storage at {drive_root} -> {unc_target}");
                 (true, None)
             }
@@ -246,30 +267,44 @@ impl MountHandle {
         let _ = std::fs::create_dir_all(&mount_dir);
 
         // Clean any stale mount from a previous crash before mounting.
-        let _ = Command::new("diskutil")
+        let _ = AsyncCommand::new("diskutil")
             .args(["unmount", "force", &mount_str])
-            .output();
-        let _ = Command::new("umount").args(["-f", &mount_str]).output();
+            .kill_on_drop(true)
+            .output()
+            .await;
+        let _ = AsyncCommand::new("umount")
+            .args(["-f", &mount_str])
+            .kill_on_drop(true)
+            .output()
+            .await;
 
-        // mount_webdav works natively on macOS without root/sudo or kernel extensions
-        // and shows up directly in Finder.
-        let output = Command::new("mount_webdav")
-            .args(["-v", "DeskSplice", &url, &mount_str])
-            .output();
+        // Async spawn prevents blocking the Tokio worker that serves WebDavServer.
+        let output = tokio::time::timeout(
+            Duration::from_secs(15),
+            AsyncCommand::new("mount_webdav")
+                .args(["-v", "DeskSplice", &url, &mount_str])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
 
         let (mounted, error) = match output {
-            Ok(out) if out.status.success() => {
+            Ok(Ok(out)) if out.status.success() => {
                 info!("mounted DeskSplice storage at {mount_str} -> {url}");
                 (true, None)
             }
-            Ok(out) => {
+            Ok(Ok(out)) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 let msg = if !stderr.is_empty() { stderr } else { stdout };
                 warn!("macos mount_webdav failed: {msg}");
                 (false, Some(format!("mount_webdav failed: {msg}")))
             }
-            Err(err) => (false, Some(format!("failed to run mount_webdav: {err}"))),
+            Ok(Err(err)) => (false, Some(format!("failed to run mount_webdav: {err}"))),
+            Err(_) => {
+                warn!("macos mount_webdav timed out after 15s");
+                (false, Some("mount_webdav timed out after 15s".into()))
+            }
         };
 
         Self {

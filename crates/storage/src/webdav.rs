@@ -41,6 +41,8 @@ impl WebDavServer {
                 }
             }
         });
+        // Yield once so the accept task moves out of the caller's LIFO slot.
+        tokio::task::yield_now().await;
         Ok(Self { addr, task })
     }
 
