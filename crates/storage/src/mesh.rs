@@ -3,17 +3,23 @@ use desksplice_protocol::{
     FileKind, STORAGE_MAX_CHUNK_BYTES, ShareInfo, StorageAttr, StorageDirEntry, StorageErrorCode,
     StorageEvent, StorageRequest, StorageResponse,
 };
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tracing::{debug, info};
+use tokio::sync::Notify;
+use tracing::{debug, info, warn};
 
 const ATTR_TTL: Duration = Duration::from_secs(20);
 const DIR_TTL: Duration = Duration::from_secs(15);
-const SMALL_FILE_MAX_BYTES: usize = 256 * 1024;
-const SMALL_FILE_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const READ_BLOCK_SIZE: u64 = 512 * 1024;
+const READ_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const STORAGE_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const STORAGE_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCONNECT_GRACE_PERIOD: Duration = Duration::from_secs(30);
+const RPC_RECONNECT_WAIT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Error)]
 pub enum VfsError {
@@ -53,10 +59,22 @@ impl VfsError {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerStorageStatus {
+    Syncing,
+    Ready,
+    Reconnecting,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemotePeerShares {
     pub peer_name: String,
     pub shares: Vec<ShareInfo>,
+    pub status: PeerStorageStatus,
+    pub error: Option<String>,
+    pub last_synced_ms: Option<u64>,
 }
 
 struct CachedAttr {
@@ -69,17 +87,19 @@ struct CachedDir {
     expires_at: Instant,
 }
 
-struct CachedFile {
-    bytes: Arc<Vec<u8>>,
+struct CachedBlock {
+    data: Arc<Vec<u8>>,
+    eof: bool,
     last_used: Instant,
+    expires_at: Instant,
 }
 
 #[derive(Default)]
 struct PeerCache {
     attrs: HashMap<(String, String), CachedAttr>,
     dirs: HashMap<(String, String), CachedDir>,
-    files: HashMap<(String, String), CachedFile>,
-    file_bytes_total: usize,
+    blocks: HashMap<(String, String, u64), CachedBlock>,
+    block_bytes_total: usize,
 }
 
 impl PeerCache {
@@ -152,39 +172,52 @@ impl PeerCache {
         );
     }
 
-    fn get_file(&mut self, share: &str, path: &str) -> Option<Arc<Vec<u8>>> {
-        let entry = self.files.get_mut(&Self::key(share, path))?;
-        entry.last_used = Instant::now();
-        Some(entry.bytes.clone())
+    fn get_block(&mut self, share: &str, path: &str, block_idx: u64) -> Option<(Arc<Vec<u8>>, bool)> {
+        let now = Instant::now();
+        let (sk, pk) = Self::key(share, path);
+        let key = (sk, pk, block_idx);
+        let entry = self.blocks.get_mut(&key)?;
+        if now > entry.expires_at {
+            if let Some(removed) = self.blocks.remove(&key) {
+                self.block_bytes_total = self.block_bytes_total.saturating_sub(removed.data.len());
+            }
+            return None;
+        }
+        entry.last_used = now;
+        Some((entry.data.clone(), entry.eof))
     }
 
-    fn put_file(&mut self, share: &str, path: &str, data: Vec<u8>) {
-        if data.len() > SMALL_FILE_MAX_BYTES {
+    fn put_block(&mut self, share: &str, path: &str, block_idx: u64, data: Vec<u8>, eof: bool) {
+        if data.len() > READ_CACHE_BUDGET_BYTES {
             return;
         }
-        let key = Self::key(share, path);
-        if let Some(old) = self.files.remove(&key) {
-            self.file_bytes_total = self.file_bytes_total.saturating_sub(old.bytes.len());
+        let now = Instant::now();
+        let (sk, pk) = Self::key(share, path);
+        let key = (sk, pk, block_idx);
+        if let Some(old) = self.blocks.remove(&key) {
+            self.block_bytes_total = self.block_bytes_total.saturating_sub(old.data.len());
         }
-        while self.file_bytes_total + data.len() > SMALL_FILE_CACHE_BUDGET_BYTES {
+        while self.block_bytes_total + data.len() > READ_CACHE_BUDGET_BYTES {
             let oldest_key = self
-                .files
+                .blocks
                 .iter()
                 .min_by_key(|(_, v)| v.last_used)
                 .map(|(k, _)| k.clone());
             let Some(k) = oldest_key else {
                 break;
             };
-            if let Some(removed) = self.files.remove(&k) {
-                self.file_bytes_total = self.file_bytes_total.saturating_sub(removed.bytes.len());
+            if let Some(removed) = self.blocks.remove(&k) {
+                self.block_bytes_total = self.block_bytes_total.saturating_sub(removed.data.len());
             }
         }
-        self.file_bytes_total += data.len();
-        self.files.insert(
+        self.block_bytes_total += data.len();
+        self.blocks.insert(
             key,
-            CachedFile {
-                bytes: Arc::new(data),
-                last_used: Instant::now(),
+            CachedBlock {
+                data: Arc::new(data),
+                eof,
+                last_used: now,
+                expires_at: now + ATTR_TTL,
             },
         );
     }
@@ -195,9 +228,17 @@ impl PeerCache {
         let key = (share_key.clone(), norm.clone());
         self.attrs.remove(&key);
         self.dirs.remove(&key);
-        if let Some(removed) = self.files.remove(&key) {
-            self.file_bytes_total = self.file_bytes_total.saturating_sub(removed.bytes.len());
-        }
+        let mut removed_bytes = 0usize;
+        self.blocks.retain(|(s, p, _), v| {
+            if s == &share_key && p == &norm {
+                removed_bytes += v.data.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.block_bytes_total = self.block_bytes_total.saturating_sub(removed_bytes);
+
         // Invalidate parent directory listing so newly added/removed files appear immediately.
         let parent = parent_path(&norm).to_string();
         let parent_key = (share_key.clone(), parent);
@@ -211,40 +252,88 @@ impl PeerCache {
                 .retain(|(s, p), _| !(s == &share_key && p.starts_with(&prefix)));
             self.dirs
                 .retain(|(s, p), _| !(s == &share_key && p.starts_with(&prefix)));
-            let mut removed_bytes = 0usize;
-            self.files.retain(|(s, p), v| {
+            let mut desc_removed_bytes = 0usize;
+            self.blocks.retain(|(s, p, _), v| {
                 if s == &share_key && p.starts_with(&prefix) {
-                    removed_bytes += v.bytes.len();
+                    desc_removed_bytes += v.data.len();
                     false
                 } else {
                     true
                 }
             });
-            self.file_bytes_total = self.file_bytes_total.saturating_sub(removed_bytes);
+            self.block_bytes_total = self.block_bytes_total.saturating_sub(desc_removed_bytes);
         }
     }
 
     fn clear(&mut self) {
         self.attrs.clear();
         self.dirs.clear();
-        self.files.clear();
-        self.file_bytes_total = 0;
+        self.blocks.clear();
+        self.block_bytes_total = 0;
     }
 }
 
-struct ConnectedPeer {
+struct PeerSessionHandle {
     session_id: u64,
-    peer_name: String,
     channel: InputChannel,
+    verified: bool,
+}
+
+struct ConnectedPeer {
+    peer_name: String,
+    sessions: Vec<PeerSessionHandle>,
     shares: Vec<ShareInfo>,
+    status: PeerStorageStatus,
+    error: Option<String>,
+    last_synced_ms: Option<u64>,
+    disconnected_at: Option<Instant>,
     cache: PeerCache,
+}
+
+impl ConnectedPeer {
+    fn active_session(&self) -> Option<(u64, InputChannel)> {
+        self.sessions
+            .iter()
+            .rev()
+            .find(|s| s.verified && !s.channel.is_closed())
+            .or_else(|| self.sessions.iter().rev().find(|s| !s.channel.is_closed()))
+            .or_else(|| self.sessions.last())
+            .map(|s| (s.session_id, s.channel.clone()))
+    }
+
+    fn active_channel(&self) -> Option<InputChannel> {
+        self.active_session().map(|(_, ch)| ch)
+    }
+
+    fn has_live_session(&self) -> bool {
+        self.sessions.iter().any(|s| !s.channel.is_closed())
+    }
+
+    fn has_verified_session(&self) -> bool {
+        self.sessions.iter().any(|s| s.verified && !s.channel.is_closed())
+    }
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
+struct PrefetchGuard {
+    inflight: Arc<Mutex<HashSet<(String, String, String, u64)>>>,
+    key: (String, String, String, u64),
+}
+
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inflight.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct StorageMesh {
     peers: Arc<RwLock<HashMap<String, ConnectedPeer>>>,
+    reconnect_notify: Arc<Notify>,
+    prefetch_inflight: Arc<Mutex<HashSet<(String, String, String, u64)>>>,
 }
 
 enum ResolvedPath<'a> {
@@ -257,50 +346,284 @@ enum ResolvedPath<'a> {
     },
 }
 
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+async fn rpc_list_shares_with_timeout(channel: &InputChannel) -> Result<Vec<ShareInfo>, String> {
+    match tokio::time::timeout(
+        STORAGE_SYNC_TIMEOUT,
+        channel.storage_rpc(&StorageRequest::ListShares),
+    )
+    .await
+    {
+        Ok(Ok(StorageResponse::Shares(list))) => Ok(list),
+        Ok(Ok(StorageResponse::Err { message, .. })) => Err(message),
+        Ok(Ok(_)) => Err("unexpected response to ListShares".into()),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err("timed out waiting for peer storage service".into()),
+    }
+}
+
 impl StorageMesh {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Attach an established peer session (e.g. Hub connection). If `shares` is non-empty,
+    /// the session is marked verified immediately; otherwise a background sync with retries
+    /// probes `ListShares` over QUIC and records Ready or Error state without clobbering
+    /// an already-verified session for the same peer.
     pub fn attach_peer(&self, peer_name: String, channel: InputChannel, shares: Vec<ShareInfo>) -> u64 {
         let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let clean = sanitize_segment(&peer_name);
         let key = clean.to_ascii_lowercase();
-        let needs_fetch = shares.is_empty();
+        let has_initial = !shares.is_empty();
         info!(
-            "storage mesh attached peer '{}' (session {session_id}) with {} share(s)",
+            "storage mesh attached peer '{}' (session {session_id}) with {} initial share(s)",
             clean,
             shares.len()
         );
-        self.peers.write().unwrap().insert(
-            key,
-            ConnectedPeer {
-                session_id,
+
+        {
+            let mut guard = self.peers.write().unwrap();
+            let entry = guard.entry(key.clone()).or_insert_with(|| ConnectedPeer {
                 peer_name: clean.clone(),
-                channel: channel.clone(),
-                shares,
+                sessions: Vec::new(),
+                shares: Vec::new(),
+                status: PeerStorageStatus::Syncing,
+                error: None,
+                last_synced_ms: None,
+                disconnected_at: None,
                 cache: PeerCache::default(),
-            },
-        );
-        if needs_fetch && tokio::runtime::Handle::try_current().is_ok() {
+            });
+            entry.peer_name = clean.clone();
+            entry.disconnected_at = None;
+            entry.sessions.push(PeerSessionHandle {
+                session_id,
+                channel: channel.clone(),
+                verified: has_initial,
+            });
+            if has_initial {
+                entry.shares = shares;
+                entry.status = PeerStorageStatus::Ready;
+                entry.error = None;
+                entry.last_synced_ms = Some(now_unix_ms());
+                entry.cache.clear();
+            } else if !entry.has_verified_session() {
+                entry.status = PeerStorageStatus::Syncing;
+                entry.error = None;
+            }
+        }
+        self.reconnect_notify.notify_waiters();
+
+        if !has_initial && tokio::runtime::Handle::try_current().is_ok() {
             let mesh = self.clone();
             tokio::spawn(async move {
-                if let Ok(StorageResponse::Shares(list)) =
-                    channel.storage_rpc(&StorageRequest::ListShares).await
-                {
-                    mesh.update_peer_shares(&clean, list);
-                }
+                mesh.sync_attached_session(&clean, session_id, channel).await;
             });
         }
         session_id
     }
 
-    pub fn update_peer_shares(&self, peer_name: &str, shares: Vec<ShareInfo>) {
+    /// Probe an incoming session before attaching it to `StorageMesh`.
+    /// Auxiliary connections (screen viewer, window picker, one-shot file transfer) do not run
+    /// `StorageHost::serve_peer` and will fail this probe, preventing them from hijacking or
+    /// polluting the peer's storage entry.
+    pub async fn probe_and_attach_peer(
+        &self,
+        peer_name: String,
+        channel: InputChannel,
+        initial_shares: Option<Vec<ShareInfo>>,
+    ) -> Result<u64, String> {
+        let list = match rpc_list_shares_with_timeout(&channel).await {
+            Ok(list) => list,
+            Err(err) => {
+                if let Some(shares) = initial_shares {
+                    // Fallback if control-channel ShareList already arrived, though RPC probe failed.
+                    warn!(
+                        "storage RPC probe failed for incoming peer '{peer_name}' ({err}); keeping control-channel share list"
+                    );
+                    let sid = self.attach_peer(peer_name.clone(), channel, shares);
+                    self.set_peer_error(
+                        &peer_name,
+                        format!("Storage RPC unreachable ({err})"),
+                    );
+                    return Ok(sid);
+                }
+                debug!(
+                    "ignoring non-storage incoming session from '{peer_name}' (probe failed: {err})"
+                );
+                return Err(err);
+            }
+        };
+
+        let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let clean = sanitize_segment(&peer_name);
+        let key = clean.to_ascii_lowercase();
+        info!(
+            "storage mesh verified incoming peer '{}' (session {session_id}) with {} share(s)",
+            clean,
+            list.len()
+        );
+
+        {
+            let mut guard = self.peers.write().unwrap();
+            let entry = guard.entry(key).or_insert_with(|| ConnectedPeer {
+                peer_name: clean.clone(),
+                sessions: Vec::new(),
+                shares: Vec::new(),
+                status: PeerStorageStatus::Ready,
+                error: None,
+                last_synced_ms: None,
+                disconnected_at: None,
+                cache: PeerCache::default(),
+            });
+            entry.peer_name = clean;
+            entry.disconnected_at = None;
+            entry.sessions.push(PeerSessionHandle {
+                session_id,
+                channel,
+                verified: true,
+            });
+            entry.shares = list;
+            entry.status = PeerStorageStatus::Ready;
+            entry.error = None;
+            entry.last_synced_ms = Some(now_unix_ms());
+            entry.cache.clear();
+        }
+        self.reconnect_notify.notify_waiters();
+        Ok(session_id)
+    }
+
+    async fn sync_attached_session(&self, peer_name: &str, session_id: u64, channel: InputChannel) {
+        let backoffs = [
+            Duration::from_millis(0),
+            Duration::from_millis(400),
+            Duration::from_millis(1000),
+        ];
+        let mut last_err = String::new();
+        for delay in backoffs {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            // Stop retrying if the session was already detached.
+            if !self.has_session(peer_name, session_id) {
+                return;
+            }
+            match rpc_list_shares_with_timeout(&channel).await {
+                Ok(list) => {
+                    self.mark_session_synced(peer_name, session_id, list);
+                    return;
+                }
+                Err(err) => {
+                    warn!(
+                        "storage ListShares sync attempt failed for '{peer_name}' (session {session_id}): {err}"
+                    );
+                    last_err = err;
+                }
+            }
+        }
+
+        // All sync attempts failed.
+        let key = sanitize_segment(peer_name).to_ascii_lowercase();
+        let mut guard = self.peers.write().unwrap();
+        if let Some(peer) = guard.get_mut(&key) {
+            if peer.sessions.iter().any(|s| s.session_id != session_id && s.verified) {
+                // Another verified session exists for this peer; drop the broken one quietly.
+                peer.sessions.retain(|s| s.session_id != session_id);
+                info!(
+                    "dropped unverified session {session_id} for '{peer_name}' (healthy session remains)"
+                );
+            } else if peer.sessions.iter().any(|s| s.session_id == session_id) {
+                peer.status = PeerStorageStatus::Error;
+                peer.error = Some(format!("Failed to sync shared folders: {last_err}"));
+            }
+        }
+    }
+
+    fn has_session(&self, peer_name: &str, session_id: u64) -> bool {
+        let key = sanitize_segment(peer_name).to_ascii_lowercase();
+        self.peers
+            .read()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|p| p.sessions.iter().any(|s| s.session_id == session_id))
+    }
+
+    fn mark_session_synced(&self, peer_name: &str, session_id: u64, shares: Vec<ShareInfo>) {
+        let key = sanitize_segment(peer_name).to_ascii_lowercase();
+        let updated = {
+            let mut guard = self.peers.write().unwrap();
+            if let Some(peer) = guard.get_mut(&key) {
+                if let Some(sess) = peer.sessions.iter_mut().find(|s| s.session_id == session_id) {
+                    sess.verified = true;
+                } else {
+                    return;
+                }
+                info!(
+                    "storage mesh synced '{}' (session {session_id}): {} share(s)",
+                    peer.peer_name,
+                    shares.len()
+                );
+                peer.shares = shares;
+                peer.status = PeerStorageStatus::Ready;
+                peer.error = None;
+                peer.disconnected_at = None;
+                peer.last_synced_ms = Some(now_unix_ms());
+                peer.cache.clear();
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.reconnect_notify.notify_waiters();
+        }
+    }
+
+    fn set_peer_error(&self, peer_name: &str, msg: String) {
         let key = sanitize_segment(peer_name).to_ascii_lowercase();
         if let Some(peer) = self.peers.write().unwrap().get_mut(&key) {
-            peer.shares = shares;
-            peer.cache.clear();
+            peer.status = PeerStorageStatus::Error;
+            peer.error = Some(msg);
         }
+    }
+
+    pub fn update_peer_shares(&self, peer_name: &str, shares: Vec<ShareInfo>) {
+        let key = sanitize_segment(peer_name).to_ascii_lowercase();
+        let updated = {
+            let mut guard = self.peers.write().unwrap();
+            if let Some(peer) = guard.get_mut(&key) {
+                if let Some(last) = peer.sessions.last_mut() {
+                    last.verified = true;
+                }
+                peer.shares = shares;
+                peer.status = PeerStorageStatus::Ready;
+                peer.error = None;
+                peer.disconnected_at = None;
+                peer.last_synced_ms = Some(now_unix_ms());
+                peer.cache.clear();
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.reconnect_notify.notify_waiters();
+        }
+    }
+
+    pub fn update_peer_shares_for_session(
+        &self,
+        peer_name: &str,
+        session_id: u64,
+        shares: Vec<ShareInfo>,
+    ) {
+        self.mark_session_synced(peer_name, session_id, shares);
     }
 
     pub fn apply_event(&self, peer_name: &str, event: StorageEvent) {
@@ -313,6 +636,9 @@ impl StorageMesh {
             StorageEvent::SharesUpdated(shares) => {
                 debug!("peer '{}' updated shares ({} total)", peer.peer_name, shares.len());
                 peer.shares = shares;
+                peer.status = PeerStorageStatus::Ready;
+                peer.error = None;
+                peer.last_synced_ms = Some(now_unix_ms());
                 peer.cache.clear();
             }
             StorageEvent::Invalidated { share, path } => {
@@ -330,14 +656,119 @@ impl StorageMesh {
 
     pub fn detach_peer_session(&self, peer_name: &str, session_id: u64) {
         let key = sanitize_segment(peer_name).to_ascii_lowercase();
-        let mut guard = self.peers.write().unwrap();
-        if guard.get(&key).is_some_and(|p| p.session_id == session_id) {
-            if let Some(removed) = guard.remove(&key) {
-                info!(
-                    "storage mesh detached peer '{}' (session {session_id})",
-                    removed.peer_name
-                );
+        let should_notify = {
+            let mut guard = self.peers.write().unwrap();
+            let should_remove = if let Some(peer) = guard.get_mut(&key) {
+                let before = peer.sessions.len();
+                peer.sessions.retain(|s| s.session_id != session_id);
+                if peer.sessions.len() != before {
+                    info!(
+                        "storage mesh detached session {session_id} for '{}' ({} session(s) remaining)",
+                        peer.peer_name,
+                        peer.sessions.len()
+                    );
+                }
+                peer.sessions.is_empty()
+            } else {
+                false
+            };
+            if should_remove {
+                guard.remove(&key);
+                true
+            } else {
+                false
             }
+        };
+        if should_notify {
+            self.reconnect_notify.notify_waiters();
+        }
+    }
+
+    pub fn mark_session_disconnected(&self, peer_name: &str, session_id: u64) {
+        self.mark_session_disconnected_with_grace(peer_name, session_id, DISCONNECT_GRACE_PERIOD);
+    }
+
+    pub fn mark_session_disconnected_with_grace(
+        &self,
+        peer_name: &str,
+        session_id: u64,
+        grace: Duration,
+    ) {
+        let key = sanitize_segment(peer_name).to_ascii_lowercase();
+        let mut start_grace_timer = false;
+        let mut removed = false;
+        {
+            let mut guard = self.peers.write().unwrap();
+            let action = if let Some(peer) = guard.get_mut(&key) {
+                let before = peer.sessions.len();
+                peer.sessions.retain(|s| s.session_id != session_id);
+                if peer.sessions.len() != before {
+                    info!(
+                        "storage mesh session {session_id} interrupted for '{}' ({} session(s) remaining)",
+                        peer.peer_name,
+                        peer.sessions.len()
+                    );
+                }
+                if peer.has_live_session() {
+                    peer.disconnected_at = None;
+                    if peer.has_verified_session() {
+                        peer.status = PeerStorageStatus::Ready;
+                        peer.error = None;
+                    }
+                    0
+                } else if peer.shares.is_empty() {
+                    1
+                } else {
+                    if peer.disconnected_at.is_none() {
+                        peer.disconnected_at = Some(Instant::now());
+                    }
+                    peer.status = PeerStorageStatus::Reconnecting;
+                    peer.error = Some("Connection interrupted — reconnecting...".into());
+                    2
+                }
+            } else {
+                0
+            };
+
+            if action == 1 {
+                guard.remove(&key);
+                removed = true;
+            } else if action == 2 {
+                start_grace_timer = true;
+            }
+        }
+
+        if removed {
+            self.reconnect_notify.notify_waiters();
+        } else if start_grace_timer && tokio::runtime::Handle::try_current().is_ok() {
+            let mesh = self.clone();
+            let key_clone = key.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(grace).await;
+                let removed_after_grace = {
+                    let mut guard = mesh.peers.write().unwrap();
+                    let expired = guard.get(&key_clone).is_some_and(|peer| {
+                        !peer.has_live_session()
+                            && peer
+                                .disconnected_at
+                                .is_some_and(|t| t.elapsed() >= grace)
+                    });
+                    if expired {
+                        if let Some(p) = guard.remove(&key_clone) {
+                            info!(
+                                "storage mesh grace period expired for '{}' — detaching",
+                                p.peer_name
+                            );
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if removed_after_grace {
+                    mesh.reconnect_notify.notify_waiters();
+                }
+            });
         }
     }
 
@@ -348,27 +779,147 @@ impl StorageMesh {
             .map(|p| RemotePeerShares {
                 peer_name: p.peer_name.clone(),
                 shares: p.shares.clone(),
+                status: p.status,
+                error: p.error.clone(),
+                last_synced_ms: p.last_synced_ms,
             })
             .collect();
         out.sort_by(|a, b| a.peer_name.cmp(&b.peer_name));
         out
     }
 
+    /// Actively re-query `ListShares` over QUIC for a single connected peer.
+    pub async fn refresh_peer(&self, peer_name: &str) -> Result<Vec<ShareInfo>, VfsError> {
+        let ch = self.peer_channel(peer_name)?;
+        match rpc_list_shares_with_timeout(&ch).await {
+            Ok(list) => {
+                self.update_peer_shares(peer_name, list.clone());
+                Ok(list)
+            }
+            Err(err) => {
+                self.set_peer_error(peer_name, format!("Refresh failed: {err}"));
+                Err(VfsError::Io(err))
+            }
+        }
+    }
+
+    /// Actively refresh shares from every connected peer.
+    pub async fn refresh_all_peers(&self) -> Vec<RemotePeerShares> {
+        let names: Vec<String> = self
+            .peers
+            .read()
+            .unwrap()
+            .values()
+            .map(|p| p.peer_name.clone())
+            .collect();
+        for name in names {
+            let _ = self.refresh_peer(&name).await;
+        }
+        self.list_remote_peers()
+    }
+
+    /// Verify live end-to-end access to a specific remote share before opening it in Finder/Explorer.
+    pub async fn verify_share_access(&self, peer_name: &str, share_id: &str) -> Result<(), VfsError> {
+        let resp = self
+            .rpc(
+                peer_name,
+                StorageRequest::ReadDir {
+                    share: share_id.to_string(),
+                    path: String::new(),
+                },
+            )
+            .await?;
+        match resp {
+            StorageResponse::DirEntries(entries) => {
+                let peer_key = sanitize_segment(peer_name).to_ascii_lowercase();
+                if let Some(p) = self.peers.write().unwrap().get_mut(&peer_key) {
+                    p.cache.put_dir(&share_id.to_ascii_lowercase(), "", entries);
+                    p.status = PeerStorageStatus::Ready;
+                    p.error = None;
+                    p.last_synced_ms = Some(now_unix_ms());
+                }
+                Ok(())
+            }
+            StorageResponse::Err { code, message } => Err(VfsError::from_code(code, message)),
+            _ => Err(VfsError::Io("unexpected response verifying share access".into())),
+        }
+    }
+
     fn peer_channel(&self, peer_name: &str) -> Result<InputChannel, VfsError> {
-        let key = peer_name.to_ascii_lowercase();
+        let key = sanitize_segment(peer_name).to_ascii_lowercase();
         self.peers
             .read()
             .unwrap()
             .get(&key)
-            .map(|p| p.channel.clone())
+            .and_then(|p| p.active_channel())
             .ok_or_else(|| VfsError::NotFound(format!("peer '{peer_name}' is offline")))
     }
 
+    async fn wait_for_channel(&self, peer_name: &str) -> Result<(u64, InputChannel), VfsError> {
+        let key = sanitize_segment(peer_name).to_ascii_lowercase();
+        let deadline = Instant::now() + RPC_RECONNECT_WAIT;
+        loop {
+            let notified = self.reconnect_notify.notified();
+            {
+                let guard = self.peers.read().unwrap();
+                let Some(peer) = guard.get(&key) else {
+                    return Err(VfsError::NotFound(format!("peer '{peer_name}' is offline")));
+                };
+                if let Some((sid, ch)) = peer.active_session()
+                    && !ch.is_closed()
+                {
+                    return Ok((sid, ch));
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(VfsError::Io(format!(
+                    "peer '{peer_name}' reconnecting timed out after {}s",
+                    RPC_RECONNECT_WAIT.as_secs()
+                )));
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return Err(VfsError::Io(format!(
+                    "peer '{peer_name}' reconnecting timed out after {}s",
+                    RPC_RECONNECT_WAIT.as_secs()
+                )));
+            }
+        }
+    }
+
     async fn rpc(&self, peer_name: &str, req: StorageRequest) -> Result<StorageResponse, VfsError> {
-        let ch = self.peer_channel(peer_name)?;
-        ch.storage_rpc(&req)
-            .await
-            .map_err(|e| VfsError::Io(e.to_string()))
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            let (sid, ch) = self.wait_for_channel(peer_name).await?;
+            match tokio::time::timeout(STORAGE_RPC_TIMEOUT, ch.storage_rpc(&req)).await {
+                Ok(Ok(resp)) => return Ok(resp),
+                Ok(Err(e)) => {
+                    last_err = format!("Storage RPC error: {e}");
+                    if ch.is_closed() {
+                        self.mark_session_disconnected(peer_name, sid);
+                    }
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        continue;
+                    }
+                }
+                Err(_) => {
+                    last_err = format!(
+                        "Storage request to '{peer_name}' timed out after {}s",
+                        STORAGE_RPC_TIMEOUT.as_secs()
+                    );
+                    warn!("{last_err}");
+                    if ch.is_closed() {
+                        self.mark_session_disconnected(peer_name, sid);
+                    }
+                    if attempt == 0 {
+                        continue;
+                    }
+                }
+            }
+        }
+        self.set_peer_error(peer_name, last_err.clone());
+        Err(VfsError::Io(last_err))
     }
 
     pub async fn stat(&self, path: &str) -> Result<StorageAttr, VfsError> {
@@ -521,6 +1072,54 @@ impl StorageMesh {
         }
     }
 
+    fn maybe_prefetch_block(&self, peer: &str, share: &str, rel: &str, block_idx: u64) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let peer_key = peer.to_ascii_lowercase();
+        let share_key = share.to_ascii_lowercase();
+        let rel_key = rel.trim_matches('/').to_ascii_lowercase();
+        let already_cached = self
+            .peers
+            .write()
+            .unwrap()
+            .get_mut(&peer_key)
+            .and_then(|p| p.cache.get_block(&share_key, rel, block_idx))
+            .is_some();
+        if already_cached {
+            return;
+        }
+        let inflight_key = (peer_key.clone(), share_key.clone(), rel_key, block_idx);
+        {
+            let mut guard = self.prefetch_inflight.lock().unwrap();
+            if !guard.insert(inflight_key.clone()) {
+                return;
+            }
+        }
+        let mesh = self.clone();
+        let peer_owned = peer.to_string();
+        let share_owned = share.to_string();
+        let rel_owned = rel.to_string();
+        let inflight = self.prefetch_inflight.clone();
+        tokio::spawn(async move {
+            let _guard = PrefetchGuard {
+                inflight,
+                key: inflight_key,
+            };
+            let req = StorageRequest::Read {
+                share: share_owned,
+                path: rel_owned.clone(),
+                offset: block_idx * READ_BLOCK_SIZE,
+                len: READ_BLOCK_SIZE as u32,
+            };
+            if let Ok(StorageResponse::Data { data, eof }) = mesh.rpc(&peer_owned, req).await
+                && let Some(p) = mesh.peers.write().unwrap().get_mut(&peer_key)
+            {
+                p.cache.put_block(&share_key, &rel_owned, block_idx, data, eof);
+            }
+        });
+    }
+
     pub async fn read(&self, path: &str, offset: u64, len: u32) -> Result<(Vec<u8>, bool), VfsError> {
         let clean = path.trim_matches('/');
         let ResolvedPath::Share { peer, share, rel } = parse_mesh_path(clean) else {
@@ -532,41 +1131,53 @@ impl StorageMesh {
 
         let peer_key = peer.to_ascii_lowercase();
         let share_key = share.to_ascii_lowercase();
+        let block_idx = offset / READ_BLOCK_SIZE;
+        let block_off = (offset % READ_BLOCK_SIZE) as usize;
 
-        // Fast path: serve from small-file RAM cache if present.
-        if let Some(cached) = self
+        let cached = self
             .peers
             .write()
             .unwrap()
             .get_mut(&peer_key)
-            .and_then(|p| p.cache.get_file(&share_key, rel))
-        {
-            let start = (offset as usize).min(cached.len());
-            let end = start.saturating_add(len as usize).min(cached.len());
-            let eof = end >= cached.len();
-            return Ok((cached[start..end].to_vec(), eof));
+            .and_then(|p| p.cache.get_block(&share_key, rel, block_idx));
+        if let Some((block, block_eof)) = cached {
+            if block_off >= block.len() {
+                return Ok((Vec::new(), block_eof));
+            }
+            let slice_end = block_off.saturating_add(len as usize).min(block.len());
+            let eof = block_eof && slice_end >= block.len();
+            if !block_eof && slice_end == block.len() {
+                self.maybe_prefetch_block(peer, share, rel, block_idx + 1);
+            }
+            return Ok((block[block_off..slice_end].to_vec(), eof));
         }
 
-        let capped = len.min(STORAGE_MAX_CHUNK_BYTES);
         let resp = self
             .rpc(
                 peer,
                 StorageRequest::Read {
                     share: share.to_string(),
                     path: rel.to_string(),
-                    offset,
-                    len: capped,
+                    offset: block_idx * READ_BLOCK_SIZE,
+                    len: READ_BLOCK_SIZE as u32,
                 },
             )
             .await?;
         match resp {
-            StorageResponse::Data { data, eof } => {
-                if offset == 0 && eof && data.len() <= SMALL_FILE_MAX_BYTES {
-                    if let Some(p) = self.peers.write().unwrap().get_mut(&peer_key) {
-                        p.cache.put_file(&share_key, rel, data.clone());
-                    }
+            StorageResponse::Data { data, eof: block_eof } => {
+                if let Some(p) = self.peers.write().unwrap().get_mut(&peer_key) {
+                    p.cache
+                        .put_block(&share_key, rel, block_idx, data.clone(), block_eof);
                 }
-                Ok((data, eof))
+                if !block_eof && block_idx > 0 {
+                    self.maybe_prefetch_block(peer, share, rel, block_idx + 1);
+                }
+                if block_off >= data.len() {
+                    return Ok((Vec::new(), block_eof));
+                }
+                let slice_end = block_off.saturating_add(len as usize).min(data.len());
+                let eof = block_eof && slice_end >= data.len();
+                Ok((data[block_off..slice_end].to_vec(), eof))
             }
             StorageResponse::Err { code, message } => Err(VfsError::from_code(code, message)),
             _ => Err(VfsError::Io("unexpected read response".into())),

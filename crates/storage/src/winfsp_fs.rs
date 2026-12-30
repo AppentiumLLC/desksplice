@@ -103,7 +103,7 @@ impl WinFspMount {
                     .filesystem_name("NTFS")
                     .case_preserved_names(true)
                     .unicode_on_disk(true)
-                    .file_info_timeout(1000)
+                    .file_info_timeout(2000)
                     .irp_timeout(60_000)
                     .post_cleanup_when_modified_only(true)
                     .supports_posix_unlink_rename(true);

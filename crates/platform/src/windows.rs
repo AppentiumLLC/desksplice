@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_ACCESS_FLAGS, DF_ALLOWOTHERACCOUNTHOOK, OpenInputDesktop,
     SetThreadDesktop,
@@ -124,6 +125,15 @@ pub fn warp_cursor(x: i32, y: i32) {
 }
 
 pub fn apply_grab_state(_grabbed: bool) {}
+
+pub fn clipboard_change_count() -> Option<u64> {
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    if seq == 0 {
+        None
+    } else {
+        Some(u64::from(seq))
+    }
+}
 
 pub fn start_input_capture() -> Result<(CaptureHandle, mpsc::UnboundedReceiver<CaptureEvent>), PlatformError> {
     let (tx, rx) = mpsc::unbounded_channel();

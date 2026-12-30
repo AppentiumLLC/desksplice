@@ -75,6 +75,35 @@ body {
   border-color: #1d4ed8;
 }
 
+.pill.warn {
+  background: #2c1e06;
+  color: #fde68a;
+  border-color: #854d0e;
+}
+
+.pill.error {
+  background: #450a0a;
+  color: #fca5a5;
+  border-color: #991b1b;
+}
+
+.error-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 9px 12px;
+  background: #3b0d0d;
+  border: 1px solid #991b1b;
+  border-radius: 8px;
+  font-size: 12px;
+  color: #fecaca;
+  gap: 10px;
+}
+
+.error-text {
+  color: #fca5a5;
+}
+
 .meta {
   font-size: 12px;
   color: var(--muted);

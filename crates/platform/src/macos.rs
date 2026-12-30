@@ -191,6 +191,10 @@ pub fn apply_grab_state(grabbed: bool) {
     }
 }
 
+pub fn clipboard_change_count() -> Option<u64> {
+    None
+}
+
 pub fn start_input_capture() -> Result<(CaptureHandle, mpsc::UnboundedReceiver<CaptureEvent>), PlatformError> {
     let (tx, rx) = mpsc::unbounded_channel();
     let grabbed = Arc::new(AtomicBool::new(false));

@@ -1,6 +1,6 @@
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::HashMap;
-use std::net::{IpAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
@@ -17,6 +17,39 @@ pub fn local_lan_ip() -> Option<IpAddr> {
         }
     }
     None
+}
+
+fn is_same_ipv4_slash24(a: Ipv4Addr, b: Ipv4Addr) -> bool {
+    let ao = a.octets();
+    let bo = b.octets();
+    ao[0] == bo[0] && ao[1] == bo[1] && ao[2] == bo[2]
+}
+
+fn is_rfc1918(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+}
+
+pub fn select_best_lan_ip(addrs: &[IpAddr], local_ip: Option<IpAddr>) -> Option<IpAddr> {
+    if addrs.is_empty() {
+        return None;
+    }
+    if let Some(IpAddr::V4(local_v4)) = local_ip
+        && let Some(match_ip) = addrs.iter().copied().find(|a| match a {
+            IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local() && is_same_ipv4_slash24(*v4, local_v4),
+            IpAddr::V6(_) => false,
+        })
+    {
+        return Some(match_ip);
+    }
+    addrs
+        .iter()
+        .copied()
+        .find(|a| matches!(a, IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() && is_rfc1918(*v4)))
+        .or_else(|| addrs.iter().copied().find(|a| matches!(a, IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local())))
+        .or_else(|| addrs.iter().copied().find(|a| a.is_ipv4() && !a.is_loopback()))
+        .or_else(|| addrs.iter().copied().find(|a| !a.is_loopback()))
+        .or_else(|| addrs.first().copied())
 }
 
 #[derive(Debug, Error)]
@@ -132,5 +165,30 @@ mod tests {
         assert_eq!(host, "desksplice-a1b2c3d4e5f6.local.");
         assert!(host.starts_with("desksplice-"));
         assert!(host.ends_with(".local."));
+    }
+
+    #[test]
+    fn select_best_lan_ip_prefers_same_subnet_over_virtual_and_link_local() {
+        let local = Some("192.168.0.50".parse().unwrap());
+        let candidates = vec![
+            "169.254.12.3".parse().unwrap(),
+            "172.18.0.1".parse().unwrap(),
+            "192.168.0.102".parse().unwrap(),
+            "10.0.0.5".parse().unwrap(),
+        ];
+        assert_eq!(
+            select_best_lan_ip(&candidates, local),
+            Some("192.168.0.102".parse().unwrap())
+        );
+
+        let no_local_candidates = vec![
+            "169.254.12.3".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+            "192.168.1.44".parse().unwrap(),
+        ];
+        assert_eq!(
+            select_best_lan_ip(&no_local_candidates, None),
+            Some("192.168.1.44".parse().unwrap())
+        );
     }
 }

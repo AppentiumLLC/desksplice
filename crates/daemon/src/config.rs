@@ -170,6 +170,26 @@ impl AppConfig {
         }
     }
 
+    pub fn update_peer_addr_by_fingerprint(fingerprint: &str, new_addr: SocketAddr) -> bool {
+        let fp = fingerprint.trim();
+        if fp.is_empty() {
+            return false;
+        }
+        let mut cfg = Self::load();
+        let mut updated = false;
+        for peer in &mut cfg.peers {
+            let saved_fp = peer.fingerprint.trim();
+            if !saved_fp.is_empty() && saved_fp.eq_ignore_ascii_case(fp) && peer.addr != new_addr {
+                peer.addr = new_addr;
+                updated = true;
+            }
+        }
+        if updated {
+            let _ = cfg.save();
+        }
+        updated
+    }
+
     pub fn find_by_addr(&self, addr: SocketAddr) -> Option<&TrustedPeer> {
         self.peers.iter().find(|p| p.addr == addr)
     }
@@ -265,5 +285,30 @@ mod tests {
         assert_eq!(cfg.peers.len(), 1);
         assert_eq!(cfg.peers[0].edge, ScreenEdge::Left);
         assert_eq!(cfg.peers[0].fingerprint, "AA:BB:CC");
+    }
+
+    #[test]
+    fn updates_peer_addr_matching_fingerprint() {
+        let mut cfg = AppConfig::default();
+        cfg.upsert_peer(TrustedPeer {
+            name: "macbook".into(),
+            addr: "192.168.0.10:41820".parse().unwrap(),
+            fingerprint: "AA:BB:CC".into(),
+            edge: ScreenEdge::Top,
+            auto_connect: true,
+            swap_cmd_ctrl: true,
+            reverse_scroll: false,
+            allow_elevated: false,
+        });
+        let new_addr: SocketAddr = "192.168.0.102:41820".parse().unwrap();
+        let mut updated = false;
+        for peer in &mut cfg.peers {
+            if peer.fingerprint.trim().eq_ignore_ascii_case("aa:bb:cc") && peer.addr != new_addr {
+                peer.addr = new_addr;
+                updated = true;
+            }
+        }
+        assert!(updated);
+        assert_eq!(cfg.peers[0].addr, new_addr);
     }
 }

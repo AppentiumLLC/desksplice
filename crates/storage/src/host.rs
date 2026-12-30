@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
@@ -17,6 +18,9 @@ const DEFAULT_VIRTUAL_TOTAL_BYTES: u64 = 1024 * 1024 * 1024 * 1024; // 1 TiB fal
 const DEFAULT_VIRTUAL_FREE_BYTES: u64 = 512 * 1024 * 1024 * 1024; // 512 GiB fallback
 const WATCH_POLL_INTERVAL_MS: u64 = 1500;
 const MAX_WATCHED_DIRS: usize = 64;
+const READ_HANDLE_TTL: Duration = Duration::from_secs(2);
+const MAX_READ_HANDLES: usize = 32;
+const WRITE_INVALIDATION_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShareConfig {
@@ -25,6 +29,68 @@ pub struct ShareConfig {
     pub path: PathBuf,
     #[serde(default)]
     pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalShareStatus {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub read_only: bool,
+    pub accessible: bool,
+    pub error: Option<String>,
+}
+
+/// Validates that a local share path exists, is a directory, and is readable by this process.
+/// Unlike `Path::exists()`, this distinguishes permission errors (e.g. macOS TCC / Removable
+/// Volumes / Full Disk Access) from missing/unmounted drives.
+pub fn validate_share_path(path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format_share_path_error(path, &e))?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "'{}' is not a directory",
+            path.display()
+        ));
+    }
+    std::fs::read_dir(path).map_err(|e| format_share_path_error(path, &e))?;
+    Ok(())
+}
+
+fn format_share_path_error(path: &Path, err: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::NotFound => format!(
+            "Drive or folder not found at '{}' (is the disk connected and mounted?)",
+            path.display()
+        ),
+        ErrorKind::PermissionDenied => {
+            if cfg!(target_os = "macos") {
+                format!(
+                    "Permission denied for '{}' — grant DeskSplice access in System Settings → Privacy & Security → Files and Folders / Full Disk Access",
+                    path.display()
+                )
+            } else {
+                format!("Permission denied accessing '{}'", path.display())
+            }
+        }
+        _ => format!("Cannot access '{}': {err}", path.display()),
+    }
+}
+
+struct ActivePeerGuard(Arc<AtomicUsize>);
+
+impl Drop for ActivePeerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl ShareConfig {
@@ -54,6 +120,9 @@ pub struct StorageHost {
     shares: Arc<RwLock<Vec<ShareConfig>>>,
     events_tx: broadcast::Sender<StorageEvent>,
     watched_dirs: Arc<Mutex<HashMap<(String, String), (PathBuf, u64)>>>,
+    active_peers: Arc<AtomicUsize>,
+    read_handles: Arc<Mutex<HashMap<PathBuf, (Arc<std::fs::File>, Instant)>>>,
+    last_invalidation: Arc<Mutex<HashMap<(String, String), Instant>>>,
 }
 
 impl StorageHost {
@@ -63,9 +132,67 @@ impl StorageHost {
             shares: Arc::new(RwLock::new(initial_shares)),
             events_tx,
             watched_dirs: Arc::new(Mutex::new(HashMap::new())),
+            active_peers: Arc::new(AtomicUsize::new(0)),
+            read_handles: Arc::new(Mutex::new(HashMap::new())),
+            last_invalidation: Arc::new(Mutex::new(HashMap::new())),
         };
         host.spawn_external_change_watcher();
         host
+    }
+
+    fn get_or_open_read_handle(&self, path: &Path) -> Result<Arc<std::fs::File>, std::io::Error> {
+        let now = Instant::now();
+        {
+            let mut guard = self.read_handles.lock().unwrap();
+            if let Some((file, last_used)) = guard.get_mut(path) {
+                if now.duration_since(*last_used) < READ_HANDLE_TTL {
+                    *last_used = now;
+                    return Ok(file.clone());
+                }
+                guard.remove(path);
+            }
+        }
+
+        let file = Arc::new(std::fs::File::open(path)?);
+        let mut guard = self.read_handles.lock().unwrap();
+        guard.retain(|_, (_, t)| now.duration_since(*t) < READ_HANDLE_TTL);
+        if guard.len() >= MAX_READ_HANDLES {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(path.to_path_buf(), (file.clone(), now));
+        Ok(file)
+    }
+
+    fn evict_read_handles(&self, path: &Path) {
+        let mut guard = self.read_handles.lock().unwrap();
+        guard.retain(|k, _| k != path && !k.starts_with(path));
+    }
+
+    fn emit_write_invalidation(&self, share_id: String, norm: String) {
+        let now = Instant::now();
+        let should_emit = {
+            let mut guard = self.last_invalidation.lock().unwrap();
+            let key = (share_id.clone(), norm.clone());
+            match guard.get(&key) {
+                Some(prev) if now.duration_since(*prev) < WRITE_INVALIDATION_MIN_INTERVAL => false,
+                _ => {
+                    guard.insert(key, now);
+                    true
+                }
+            }
+        };
+        if should_emit {
+            let _ = self.events_tx.send(StorageEvent::Invalidated {
+                share: share_id,
+                path: norm,
+            });
+        }
     }
 
     pub fn set_shares(&self, shares: Vec<ShareConfig>) {
@@ -78,23 +205,61 @@ impl StorageHost {
         self.shares.read().unwrap().clone()
     }
 
+    pub fn shares_status(&self) -> Vec<LocalShareStatus> {
+        let shares = self.shares.read().unwrap().clone();
+        shares
+            .into_iter()
+            .map(|s| match validate_share_path(&s.path) {
+                Ok(()) => LocalShareStatus {
+                    id: s.id,
+                    name: s.name,
+                    path: s.path,
+                    read_only: s.read_only,
+                    accessible: true,
+                    error: None,
+                },
+                Err(err) => LocalShareStatus {
+                    id: s.id,
+                    name: s.name,
+                    path: s.path,
+                    read_only: s.read_only,
+                    accessible: false,
+                    error: Some(err),
+                },
+            })
+            .collect()
+    }
+
+    pub fn active_peer_count(&self) -> usize {
+        self.active_peers.load(Ordering::SeqCst)
+    }
+
     pub fn list_shares_info(&self) -> Vec<ShareInfo> {
         let shares = self.shares.read().unwrap().clone();
         shares
             .into_iter()
-            .filter(|s| s.path.exists())
-            .map(|s| ShareInfo {
-                id: s.id,
-                name: s.name,
-                read_only: s.read_only,
-                total_bytes: DEFAULT_VIRTUAL_TOTAL_BYTES,
-                free_bytes: DEFAULT_VIRTUAL_FREE_BYTES,
+            .filter_map(|s| match validate_share_path(&s.path) {
+                Ok(()) => Some(ShareInfo {
+                    id: s.id,
+                    name: s.name,
+                    read_only: s.read_only,
+                    total_bytes: DEFAULT_VIRTUAL_TOTAL_BYTES,
+                    free_bytes: DEFAULT_VIRTUAL_FREE_BYTES,
+                }),
+                Err(reason) => {
+                    warn!("skipping inaccessible share '{}' ({}): {reason}", s.name, s.id);
+                    None
+                }
             })
             .collect()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<StorageEvent> {
         self.events_tx.subscribe()
+    }
+
+    pub fn event_subscriber_count(&self) -> usize {
+        self.events_tx.receiver_count()
     }
 
     fn spawn_external_change_watcher(&self) {
@@ -158,7 +323,10 @@ impl StorageHost {
     /// Spawn background RPC server + invalidation event pusher on an established peer connection.
     pub fn serve_peer(&self, channel: InputChannel) -> tokio::task::JoinHandle<()> {
         let host = self.clone();
+        host.active_peers.fetch_add(1, Ordering::SeqCst);
+        let peer_guard = ActivePeerGuard(host.active_peers.clone());
         tokio::spawn(async move {
+            let _peer_guard = peer_guard;
             // Event push task
             let event_channel = channel.clone();
             let event_host = host.clone();
@@ -167,24 +335,27 @@ impl StorageHost {
                 let mut sender = match event_channel.open_storage_events_sender().await {
                     Ok(s) => s,
                     Err(err) => {
-                        debug!("storage event stream open failed: {err}");
+                        warn!("storage event stream open failed: {err}");
                         return;
                     }
                 };
                 let initial = StorageEvent::SharesUpdated(event_host.list_shares_info());
-                if sender.send_event(&initial).await.is_err() {
+                if let Err(err) = sender.send_event(&initial).await {
+                    warn!("initial storage shares event send failed: {err}");
                     return;
                 }
                 loop {
                     match rx.recv().await {
                         Ok(ev) => {
-                            if sender.send_event(&ev).await.is_err() {
+                            if let Err(err) = sender.send_event(&ev).await {
+                                warn!("storage event send failed: {err}");
                                 break;
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             let refresh = StorageEvent::SharesUpdated(event_host.list_shares_info());
-                            if sender.send_event(&refresh).await.is_err() {
+                            if let Err(err) = sender.send_event(&refresh).await {
+                                warn!("storage lagged refresh send failed: {err}");
                                 break;
                             }
                         }
@@ -192,6 +363,8 @@ impl StorageHost {
                     }
                 }
             });
+
+            let _event_guard = AbortOnDrop(event_task);
 
             // Concurrent bidirectional RPC accept loop
             loop {
@@ -219,7 +392,6 @@ impl StorageHost {
                 }
             }
 
-            event_task.abort();
             info!("storage host peer loop ended");
         })
     }
@@ -358,33 +530,33 @@ impl StorageHost {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let mut file = match tokio::fs::File::open(&full).await {
-            Ok(f) => f,
-            Err(e) => return io_err_resp(e),
-        };
-        let file_len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
-        if offset >= file_len {
-            return StorageResponse::Data {
-                data: Vec::new(),
-                eof: true,
-            };
-        }
-        if let Err(e) = file.seek(SeekFrom::Start(offset)).await {
-            return io_err_resp(e);
-        }
+        let host = self.clone();
         let capped = len.min(STORAGE_MAX_CHUNK_BYTES) as usize;
-        let mut buf = vec![0u8; capped];
-        let mut total = 0usize;
-        while total < capped {
-            match file.read(&mut buf[total..]).await {
-                Ok(0) => break,
-                Ok(n) => total += n,
-                Err(e) => return io_err_resp(e),
+        let res = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, bool), std::io::Error> {
+            let file = host.get_or_open_read_handle(&full)?;
+            let file_len = file.metadata()?.len();
+            if offset >= file_len {
+                return Ok((Vec::new(), true));
             }
+            let mut buf = vec![0u8; capped];
+            let mut total = 0usize;
+            while total < capped {
+                let n = read_file_at(&file, &mut buf[total..], offset + total as u64)?;
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            buf.truncate(total);
+            let eof = offset.saturating_add(total as u64) >= file_len;
+            Ok((buf, eof))
+        })
+        .await;
+        match res {
+            Ok(Ok((data, eof))) => StorageResponse::Data { data, eof },
+            Ok(Err(e)) => io_err_resp(e),
+            Err(e) => err_resp(StorageErrorCode::Io, e.to_string()),
         }
-        buf.truncate(total);
-        let eof = offset.saturating_add(total as u64) >= file_len;
-        StorageResponse::Data { data: buf, eof }
     }
 
     async fn handle_write(
@@ -399,6 +571,7 @@ impl StorageHost {
             Ok(v) => v,
             Err(e) => return e,
         };
+        self.evict_read_handles(&full);
         let mut opts = tokio::fs::OpenOptions::new();
         opts.create(true).write(true);
         if truncate {
@@ -420,10 +593,7 @@ impl StorageHost {
             Ok(m) => m,
             Err(e) => return io_err_resp(e),
         };
-        let _ = self.events_tx.send(StorageEvent::Invalidated {
-            share: cfg.id,
-            path: norm,
-        });
+        self.emit_write_invalidation(cfg.id, norm);
         StorageResponse::Written {
             bytes: data.len() as u32,
             attr: metadata_to_attr(&meta, cfg.read_only),
@@ -435,6 +605,7 @@ impl StorageHost {
             Ok(v) => v,
             Err(e) => return e,
         };
+        self.evict_read_handles(&full);
         let mut opts = tokio::fs::OpenOptions::new();
         opts.create(true).write(true);
         if truncate {
@@ -482,6 +653,7 @@ impl StorageHost {
         if norm.is_empty() {
             return err_resp(StorageErrorCode::PermissionDenied, "cannot remove share root");
         }
+        self.evict_read_handles(&full);
         let meta = match tokio::fs::symlink_metadata(&full).await {
             Ok(m) => m,
             Err(e) => return io_err_resp(e),
@@ -522,6 +694,8 @@ impl StorageHost {
             Ok(v) => v,
             Err(e) => return e,
         };
+        self.evict_read_handles(&src);
+        self.evict_read_handles(&dst);
         if !overwrite && dst.exists() {
             return err_resp(StorageErrorCode::AlreadyExists, "destination already exists");
         }
@@ -553,6 +727,7 @@ impl StorageHost {
             Ok(v) => v,
             Err(e) => return e,
         };
+        self.evict_read_handles(&full);
         let file = match tokio::fs::OpenOptions::new().write(true).open(&full).await {
             Ok(f) => f,
             Err(e) => return io_err_resp(e),
@@ -581,6 +756,7 @@ impl StorageHost {
             Ok(v) => v,
             Err(e) => return e,
         };
+        self.evict_read_handles(&full);
         let ts = UNIX_EPOCH + Duration::from_millis(modified_ms);
         let res = tokio::task::spawn_blocking(move || {
             let file = std::fs::OpenOptions::new().write(true).open(&full)?;
@@ -703,6 +879,26 @@ fn is_os_volume_clutter(name: &str) -> bool {
             | "$RECYCLE.BIN"
             | "System Volume Information"
     )
+}
+
+fn read_file_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(buf, offset)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::{Read, Seek};
+        let mut cloned = file.try_clone()?;
+        cloned.seek(SeekFrom::Start(offset))?;
+        cloned.read(buf)
+    }
 }
 
 fn system_time_to_ms(t: SystemTime) -> u64 {

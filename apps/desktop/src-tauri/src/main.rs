@@ -3,14 +3,19 @@
 use desksplice_daemon::config::{AppConfig, TrustedPeer, decode_invite, encode_invite};
 use desksplice_daemon::hub::HubController;
 use desksplice_daemon::session::{HostSessionEvent, run_host_session_with_storage};
-use desksplice_net::{DeviceIdentity, LanDiscovery, QuicClient, QuicServer, local_lan_ip};
+use desksplice_net::{
+    DeviceIdentity, LanDiscovery, QuicClient, QuicServer, local_lan_ip, select_best_lan_ip,
+};
 use desksplice_platform::{
     PermissionStatus, check_permissions, is_running_elevated, primary_display,
 };
 use desksplice_protocol::{
-    ControlMessage, DeviceId, MonitorInfo, OsKind, PeerInfo, ScreenEdge, ShareInfo, WindowInfo,
+    ControlMessage, DeviceId, MonitorInfo, OsKind, PeerInfo, ScreenEdge, WindowInfo,
 };
-use desksplice_storage::{MountHandle, MountStatus, ShareConfig, StorageHost, StorageMesh};
+use desksplice_storage::{
+    LocalShareStatus, MountHandle, MountStatus, RemotePeerShares, ShareConfig, StorageHost,
+    StorageMesh, validate_share_path,
+};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -68,16 +73,11 @@ struct LanPeerDto {
 }
 
 #[derive(Clone, Serialize)]
-struct RemotePeerSharesDto {
-    peer_name: String,
-    shares: Vec<ShareInfo>,
-}
-
-#[derive(Clone, Serialize)]
 struct StorageStatusDto {
     mount: MountStatus,
-    local_shares: Vec<ShareConfig>,
-    remote_peers: Vec<RemotePeerSharesDto>,
+    local_shares: Vec<LocalShareStatus>,
+    remote_peers: Vec<RemotePeerShares>,
+    active_storage_peers: usize,
 }
 
 struct AppState {
@@ -193,11 +193,25 @@ fn locate_viewer_binary() -> PathBuf {
     PathBuf::from(BIN_NAME)
 }
 
+fn cached_local_lan_ip() -> Option<std::net::IpAddr> {
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, Option<std::net::IpAddr>)>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap();
+    if let Some((fetched_at, ip)) = *guard
+        && fetched_at.elapsed() < Duration::from_secs(15)
+    {
+        return ip;
+    }
+    let ip = local_lan_ip();
+    *guard = Some((Instant::now(), ip));
+    ip
+}
+
 #[tauri::command]
 fn get_status(state: State<'_, AppState>) -> LocalStatus {
     let display = primary_display();
     let cfg = AppConfig::load();
-    let ip = local_lan_ip()
+    let ip = cached_local_lan_ip()
         .map(|a| a.to_string())
         .unwrap_or_else(|| "127.0.0.1".into());
     let invite_uri = ip
@@ -458,7 +472,10 @@ async fn list_remote_monitors(
 
     loop {
         match session.recv_control().await.map_err(|e| e.to_string())? {
-            ControlMessage::MonitorList(monitors) => return Ok(monitors),
+            ControlMessage::MonitorList(monitors) => {
+                session.close("done");
+                return Ok(monitors);
+            }
             _ => continue,
         }
     }
@@ -490,7 +507,10 @@ async fn list_remote_windows(
 
     loop {
         match session.recv_control().await.map_err(|e| e.to_string())? {
-            ControlMessage::WindowList(windows) => return Ok(windows),
+            ControlMessage::WindowList(windows) => {
+                session.close("done");
+                return Ok(windows);
+            }
             ControlMessage::Hello(_) => continue,
             _ => continue,
         }
@@ -527,6 +547,7 @@ async fn send_file_to_peer(
         .await
         .map_err(|e| e.to_string())?;
     let _ = control.recv().await;
+    input.close("done");
     Ok(format!("Sent {} ({} bytes)", meta.name, meta.size))
 }
 
@@ -577,6 +598,10 @@ fn open_path_in_os(path: &Path) -> Result<(), String> {
 
 #[tauri::command]
 fn get_storage_status(state: State<'_, AppState>) -> StorageStatusDto {
+    build_storage_status(&state)
+}
+
+fn build_storage_status(state: &AppState) -> StorageStatusDto {
     let mount = state
         .mount_handle
         .lock()
@@ -594,21 +619,21 @@ fn get_storage_status(state: State<'_, AppState>) -> StorageStatusDto {
             local_url: String::new(),
             error: None,
         });
-    let local_shares = state.storage_host.shares();
-    let remote_peers = state
-        .storage_mesh
-        .list_remote_peers()
-        .into_iter()
-        .map(|p| RemotePeerSharesDto {
-            peer_name: p.peer_name,
-            shares: p.shares,
-        })
-        .collect();
+    let local_shares = state.storage_host.shares_status();
+    let remote_peers = state.storage_mesh.list_remote_peers();
+    let active_storage_peers = state.storage_host.active_peer_count();
     StorageStatusDto {
         mount,
         local_shares,
         remote_peers,
+        active_storage_peers,
     }
+}
+
+#[tauri::command]
+async fn refresh_remote_shares(state: State<'_, AppState>) -> Result<StorageStatusDto, String> {
+    let _ = state.storage_mesh.refresh_all_peers().await;
+    Ok(build_storage_status(&state))
 }
 
 #[tauri::command]
@@ -626,6 +651,7 @@ async fn pick_and_add_share(
     let Some(path) = picked else {
         return Ok(None);
     };
+    validate_share_path(&path)?;
     let display_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -724,6 +750,19 @@ async fn open_mounted_storage(
     state: State<'_, AppState>,
     subpath: Option<String>,
 ) -> Result<(), String> {
+    // If opening a specific remote share ("<peer>/<share>"), verify live access first
+    // so Finder/Explorer never hangs on a broken or inaccessible share.
+    if let Some(sub) = &subpath {
+        let parts: Vec<&str> = sub.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+        if parts.len() >= 2 {
+            state
+                .storage_mesh
+                .verify_share_access(parts[0], parts[1])
+                .await
+                .map_err(|e| format!("Cannot access '{}' on {}: {e}", parts[1], parts[0]))?;
+        }
+    }
+
     let existing_mp = state
         .mount_handle
         .lock()
@@ -862,14 +901,10 @@ fn main() {
                     if peer.device_id == self_id || peer.addresses.is_empty() {
                         continue;
                     }
-                    let ip = peer
-                        .addresses
-                        .iter()
-                        .find(|a| a.is_ipv4() && !a.is_loopback())
-                        .or_else(|| peer.addresses.iter().find(|a| a.is_ipv4()))
-                        .or_else(|| peer.addresses.iter().find(|a| !a.is_loopback()))
-                        .unwrap_or(&peer.addresses[0]);
-                    let socket_addr = SocketAddr::new(*ip, peer.port);
+                    let Some(ip) = select_best_lan_ip(&peer.addresses, cached_local_lan_ip()) else {
+                        continue;
+                    };
+                    let socket_addr = SocketAddr::new(ip, peer.port);
                     let clean_name = peer
                         .name
                         .split('.')
@@ -878,6 +913,7 @@ fn main() {
                         .to_string();
                     if !peer.fingerprint.trim().is_empty() {
                         AppConfig::save_observed_fingerprint(socket_addr, &peer.fingerprint);
+                        AppConfig::update_peer_addr_by_fingerprint(&peer.fingerprint, socket_addr);
                     }
                     peers_map.lock().unwrap().insert(
                         peer.device_id.clone(),
@@ -968,12 +1004,33 @@ fn main() {
 
     let auto_hub = hub.clone();
     tauri::async_runtime::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(8));
+        use std::time::{Duration, Instant};
+        let mut backoff_by_addr: HashMap<SocketAddr, (Instant, Duration)> = HashMap::new();
         loop {
-            tick.tick().await;
+            let woke_from_disconnect = tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => false,
+                _ = auto_hub.notified_disconnect() => true,
+            };
+            if woke_from_disconnect {
+                backoff_by_addr.clear();
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
             let connected = auto_hub.connected_peers();
+            let now = Instant::now();
+            let mut join_set = tokio::task::JoinSet::new();
+
             for peer in AppConfig::load().peers {
-                if !peer.auto_connect || connected.contains_key(&peer.edge) {
+                if !peer.auto_connect {
+                    backoff_by_addr.remove(&peer.addr);
+                    continue;
+                }
+                if connected.contains_key(&peer.edge) {
+                    backoff_by_addr.remove(&peer.addr);
+                    continue;
+                }
+                if let Some((next_try_at, _)) = backoff_by_addr.get(&peer.addr)
+                    && now < *next_try_at
+                {
                     continue;
                 }
                 let fp = if peer.fingerprint.trim().is_empty() {
@@ -981,18 +1038,35 @@ fn main() {
                 } else {
                     Some(peer.fingerprint.clone())
                 };
-                if let Ok(session) = QuicClient::connect(peer.addr, fp).await {
-                    if let Some(observed_fp) = session.peer_fingerprint() {
-                        AppConfig::save_observed_fingerprint(peer.addr, observed_fp);
+                join_set.spawn(async move {
+                    let res = QuicClient::connect(peer.addr, fp).await;
+                    (peer, res)
+                });
+            }
+
+            while let Some(Ok((peer, res))) = join_set.join_next().await {
+                match res {
+                    Ok(session) => {
+                        if let Some(observed_fp) = session.peer_fingerprint() {
+                            AppConfig::save_observed_fingerprint(peer.addr, observed_fp);
+                        }
+                        backoff_by_addr.remove(&peer.addr);
+                        auto_hub.attach(
+                            peer.edge,
+                            peer.addr.to_string(),
+                            session,
+                            peer.swap_cmd_ctrl,
+                            peer.reverse_scroll,
+                            peer.allow_elevated,
+                        );
                     }
-                    auto_hub.attach(
-                        peer.edge,
-                        peer.addr.to_string(),
-                        session,
-                        peer.swap_cmd_ctrl,
-                        peer.reverse_scroll,
-                        peer.allow_elevated,
-                    );
+                    Err(_) => {
+                        let next_backoff = backoff_by_addr
+                            .get(&peer.addr)
+                            .map(|(_, prev)| (*prev * 2).min(Duration::from_secs(8)))
+                            .unwrap_or_else(|| Duration::from_millis(300));
+                        backoff_by_addr.insert(peer.addr, (Instant::now() + next_backoff, next_backoff));
+                    }
                 }
             }
         }
@@ -1018,11 +1092,18 @@ fn main() {
     tauri::Builder::default()
         .manage(state)
         .on_window_event(|window, event| {
-            if window.label() == "main"
-                && let tauri::WindowEvent::CloseRequested { api, .. } = event
-            {
-                api.prevent_close();
-                let _ = window.hide();
+            if window.label() == "main" {
+                match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        window.state::<AppState>().hub.set_thumbnails_enabled(false);
+                        let _ = window.hide();
+                    }
+                    tauri::WindowEvent::Focused(true) => {
+                        window.state::<AppState>().hub.set_thumbnails_enabled(true);
+                    }
+                    _ => {}
+                }
             }
         })
         .setup(move |app| {
@@ -1032,6 +1113,7 @@ fn main() {
                 for stream in single_instance_listener.incoming() {
                     if stream.is_ok() {
                         if let Some(win) = app_handle.get_webview_window("main") {
+                            app_handle.state::<AppState>().hub.set_thumbnails_enabled(true);
                             let _ = win.show();
                             let _ = win.unminimize();
                             let _ = win.set_focus();
@@ -1050,6 +1132,7 @@ fn main() {
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(win) = app.get_webview_window("main") {
+                            app.state::<AppState>().hub.set_thumbnails_enabled(true);
                             let _ = win.show();
                             let _ = win.set_focus();
                         }
@@ -1087,6 +1170,7 @@ fn main() {
             open_downloads_folder,
             open_remote_viewer,
             get_storage_status,
+            refresh_remote_shares,
             pick_and_add_share,
             remove_share,
             toggle_share_readonly,

@@ -5,19 +5,20 @@ use desksplice_media::{
 };
 use desksplice_net::{IncomingStream, InputChannel, PeerSession};
 use desksplice_platform::{
-    CaptureEvent, CaptureHandle, SystemClipboard, SystemInputInjector, start_input_capture,
-    virtual_desktop_bounds,
+    CaptureEvent, CaptureHandle, ClipboardContent, ClipboardService, SystemInputInjector,
+    start_input_capture, virtual_desktop_bounds,
 };
-use desksplice_protocol::{ControlMessage, DisplayRect, InputEvent, OsKind, PeerInfo, ScreenEdge};
+use desksplice_protocol::{
+    ControlMessage, DisplayRect, InputEvent, OsKind, PeerInfo, ScreenEdge, ShareInfo, StorageEvent,
+};
 use desksplice_storage::{StorageHost, StorageMesh};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
 const EDGE_INSET: i32 = 8;
-const CLIPBOARD_POLL_MS: u64 = 500;
 
 #[derive(Debug, Clone)]
 pub enum HostSessionEvent {
@@ -32,6 +33,14 @@ impl Drop for ReleaseGrabOnDrop {
         if let Some(handle) = &self.0 {
             handle.set_grabbed(false);
         }
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -171,12 +180,8 @@ async fn run_session_inner(
     control.send(&ControlMessage::Hello(local_info)).await?;
 
     let local_display = virtual_desktop_bounds();
-    let mut clipboard = SystemClipboard::new().ok();
-    let mut last_clipboard = clipboard
-        .as_mut()
-        .and_then(|cb| cb.get_text().ok())
-        .unwrap_or_default();
-    let mut last_image_hash: Option<u64> = None;
+    let clipboard = ClipboardService::global();
+    let mut clip_rx = clipboard.subscribe();
 
     let (capture_handle, mut capture_rx): (Option<CaptureHandle>, mpsc::UnboundedReceiver<CaptureEvent>) =
         if enable_local_capture {
@@ -198,8 +203,9 @@ async fn run_session_inner(
     let remote_cursor: Arc<Mutex<Option<(i32, i32, ScreenEdge)>>> = Arc::new(Mutex::new(None));
     let allow_elevated = Arc::new(AtomicBool::new(false));
     let mut stream_task: Option<tokio::task::JoinHandle<()>> = None;
-    let mut clip_tick = tokio::time::interval(Duration::from_millis(CLIPBOARD_POLL_MS));
     let (leave_tx, mut leave_rx) = mpsc::unbounded_channel::<()>();
+    let (out_ctrl_tx, mut out_ctrl_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    let thumb_in_flight = Arc::new(AtomicBool::new(false));
 
     // Dedicated input injection task so clipboard polling and control messages never add keyboard/mouse lag.
     let input_recv_ch = input.clone();
@@ -241,7 +247,11 @@ async fn run_session_inner(
     });
 
     let remote_peer_name: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let mut storage_session_id: Option<u64> = None;
+    let pending_shares: Arc<Mutex<Option<Vec<ShareInfo>>>> = Arc::new(Mutex::new(None));
+    let storage_session_id: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+    let mut storage_probe_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut host_events_rx: Option<broadcast::Receiver<StorageEvent>> =
+        storage_host.as_ref().map(|h| h.subscribe());
     let storage_host_task = storage_host
         .as_ref()
         .map(|host| host.serve_peer(input.clone()));
@@ -249,8 +259,10 @@ async fn run_session_inner(
     let file_input = input.clone();
     let mesh_for_events = storage_mesh.clone();
     let peer_name_for_events = remote_peer_name.clone();
+    let pending_for_events = pending_shares.clone();
     let file_task = tokio::spawn(async move {
         let dest = AppConfig::downloads_dir();
+        let mut _active_events_guard: Option<AbortOnDrop> = None;
         while let Ok(stream) = file_input.accept_stream().await {
             match stream {
                 IncomingStream::File(mut rx) => match rx.save_to_dir(&dest).await {
@@ -267,15 +279,18 @@ async fn run_session_inner(
                 IncomingStream::StorageEvents(mut ev_rx) => {
                     let mesh_opt = mesh_for_events.clone();
                     let name_arc = peer_name_for_events.clone();
-                    tokio::spawn(async move {
+                    let pending_arc = pending_for_events.clone();
+                    _active_events_guard = Some(AbortOnDrop(tokio::spawn(async move {
                         while let Ok(ev) = ev_rx.recv_event().await {
                             if let (Some(mesh), Some(peer_name)) =
                                 (&mesh_opt, name_arc.lock().unwrap().clone())
                             {
                                 mesh.apply_event(&peer_name, ev);
+                            } else if let StorageEvent::SharesUpdated(shares) = ev {
+                                *pending_arc.lock().unwrap() = Some(shares);
                             }
                         }
-                    });
+                    })));
                 }
                 IncomingStream::Video(_) => {}
             }
@@ -284,34 +299,56 @@ async fn run_session_inner(
 
     let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = loop {
         tokio::select! {
+            ev = async {
+                match host_events_rx.as_mut() {
+                    Some(rx) => Some(rx.recv().await),
+                    None => std::future::pending().await,
+                }
+            } => {
+                match ev {
+                    Some(Ok(StorageEvent::SharesUpdated(shares))) => {
+                        if let Err(err) = control.send(&ControlMessage::ShareList(shares)).await {
+                            break Err(Box::new(err));
+                        }
+                    }
+                    Some(Err(broadcast::error::RecvError::Lagged(_))) => {
+                        if let Some(host) = &storage_host {
+                            let shares = host.list_shares_info();
+                            if let Err(err) = control.send(&ControlMessage::ShareList(shares)).await {
+                                break Err(Box::new(err));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(out_msg) = out_ctrl_rx.recv() => {
+                if let Err(err) = control.send(&out_msg).await {
+                    break Err(Box::new(err));
+                }
+            }
             Some(()) = leave_rx.recv() => {
                 if let Err(err) = control.send(&ControlMessage::LeaveScreen).await {
                     break Err(Box::new(err));
                 }
             }
-            _ = clip_tick.tick() => {
-                if let Some(cb) = clipboard.as_mut() {
-                    if let Ok(text) = cb.get_text()
-                        && text != last_clipboard
-                    {
-                        last_clipboard = text.clone();
+            ev = clip_rx.recv() => {
+                match ev {
+                    Ok(ClipboardContent::Text(text)) => {
                         if let Err(err) = control.send(&ControlMessage::ClipboardText(text)).await {
                             break Err(Box::new(err));
                         }
-                    } else if let Ok((width, height, png)) = cb.get_image_png()
-                        && png.len() < 3_500_000
-                    {
-                        let hash = hash_bytes(&png);
-                        if last_image_hash != Some(hash) {
-                            last_image_hash = Some(hash);
-                            if let Err(err) = control
-                                .send(&ControlMessage::ClipboardImage { width, height, png })
-                                .await
-                            {
-                                break Err(Box::new(err));
-                            }
+                    }
+                    Ok(ClipboardContent::ImagePng { width, height, png }) => {
+                        if let Err(err) = control
+                            .send(&ControlMessage::ClipboardImage { width, height, png })
+                            .await
+                        {
+                            break Err(Box::new(err));
                         }
                     }
+                    Err(broadcast::error::RecvError::Lagged(_))
+                    | Err(broadcast::error::RecvError::Closed) => {}
                 }
             }
             Some(cap) = capture_rx.recv() => {
@@ -360,8 +397,27 @@ async fn run_session_inner(
                         );
                         *remote_peer_name.lock().unwrap() = Some(peer.name.clone());
                         if let Some(mesh) = &storage_mesh {
-                            storage_session_id =
-                                Some(mesh.attach_peer(peer.name.clone(), input.clone(), Vec::new()));
+                            let initial = pending_shares.lock().unwrap().take();
+                            let probe_mesh = mesh.clone();
+                            let probe_name = peer.name.clone();
+                            let probe_input = input.clone();
+                            let sid_slot = storage_session_id.clone();
+                            if let Some(prev) = storage_probe_task.take() {
+                                prev.abort();
+                            }
+                            storage_probe_task = Some(tokio::spawn(async move {
+                                if let Ok(sid) = probe_mesh
+                                    .probe_and_attach_peer(probe_name.clone(), probe_input, initial)
+                                    .await
+                                {
+                                    let mut guard = sid_slot.lock().unwrap();
+                                    if guard.is_some() {
+                                        probe_mesh.detach_peer_session(&probe_name, sid);
+                                    } else {
+                                        *guard = Some(sid);
+                                    }
+                                }
+                            }));
                             let _ = control.send(&ControlMessage::ListShares).await;
                         }
                         if let Some(host) = &storage_host {
@@ -396,20 +452,20 @@ async fn run_session_inner(
                         info!("control returned to local screen");
                     }
                     ControlMessage::ClipboardText(text) => {
-                        last_clipboard = text.clone();
-                        if let Some(cb) = clipboard.as_mut()
-                            && let Err(err) = cb.set_text(&text)
-                        {
-                            warn!("clipboard write failed: {err}");
-                        }
+                        let cb = clipboard.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = cb.set_text(text).await {
+                                warn!("clipboard write failed: {err}");
+                            }
+                        });
                     }
                     ControlMessage::ClipboardImage { png, .. } => {
-                        last_image_hash = Some(hash_bytes(&png));
-                        if let Some(cb) = clipboard.as_mut()
-                            && let Err(err) = cb.set_image_png(&png)
-                        {
-                            warn!("clipboard image write failed: {err}");
-                        }
+                        let cb = clipboard.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = cb.set_image_png(png).await {
+                                warn!("clipboard image write failed: {err}");
+                            }
+                        });
                     }
                     ControlMessage::ListMonitors => {
                         let monitors = tokio::task::spawn_blocking(list_monitors)
@@ -460,16 +516,20 @@ async fn run_session_inner(
                         ));
                     }
                     ControlMessage::RequestThumbnail { max_width } => {
-                        let width_cap = max_width.clamp(120, 640);
-                        if let Ok(Ok((width, height, jpeg))) = tokio::task::spawn_blocking(move || {
-                            capture_thumbnail_jpeg(width_cap, 55)
-                        })
-                        .await
-                            && let Err(err) = control
-                                .send(&ControlMessage::Thumbnail { width, height, jpeg })
-                                .await
-                        {
-                            break Err(Box::new(err));
+                        if !thumb_in_flight.swap(true, Ordering::SeqCst) {
+                            let width_cap = max_width.clamp(120, 640);
+                            let flag = thumb_in_flight.clone();
+                            let tx = out_ctrl_tx.clone();
+                            tokio::spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    capture_thumbnail_jpeg(width_cap, 55)
+                                })
+                                .await;
+                                flag.store(false, Ordering::SeqCst);
+                                if let Ok(Ok((width, height, jpeg))) = res {
+                                    let _ = tx.send(ControlMessage::Thumbnail { width, height, jpeg });
+                                }
+                            });
                         }
                     }
                     ControlMessage::Thumbnail { .. } => {}
@@ -498,10 +558,23 @@ async fn run_session_inner(
                         }
                     }
                     ControlMessage::ShareList(shares) => {
-                        if let (Some(mesh), Some(peer_name)) =
-                            (&storage_mesh, remote_peer_name.lock().unwrap().clone())
-                        {
-                            mesh.update_peer_shares(&peer_name, shares);
+                        if let Some(mesh) = &storage_mesh {
+                            if let Some(peer_name) = remote_peer_name.lock().unwrap().clone() {
+                                let existing_sid = *storage_session_id.lock().unwrap();
+                                if let Some(sid) = existing_sid {
+                                    mesh.update_peer_shares_for_session(&peer_name, sid, shares);
+                                } else {
+                                    // Peer explicitly announced ShareList over control channel;
+                                    // attach it so shares appear immediately and cancel redundant probe.
+                                    if let Some(prev) = storage_probe_task.take() {
+                                        prev.abort();
+                                    }
+                                    let sid = mesh.attach_peer(peer_name, input.clone(), shares);
+                                    *storage_session_id.lock().unwrap() = Some(sid);
+                                }
+                            } else {
+                                *pending_shares.lock().unwrap() = Some(shares);
+                            }
                         }
                     }
                     ControlMessage::MonitorList(_) | ControlMessage::WindowList(_) => {}
@@ -519,26 +592,27 @@ async fn run_session_inner(
     if let Some(task) = stream_task.take() {
         task.abort();
     }
+    if let Some(task) = storage_probe_task.take() {
+        task.abort();
+    }
     if let Some(task) = storage_host_task {
         task.abort();
     }
     if let (Some(mesh), Some(peer_name), Some(sid)) = (
         &storage_mesh,
         remote_peer_name.lock().unwrap().clone(),
-        storage_session_id,
+        *storage_session_id.lock().unwrap(),
     ) {
-        mesh.detach_peer_session(&peer_name, sid);
+        if result.is_err() {
+            mesh.mark_session_disconnected(&peer_name, sid);
+        } else {
+            mesh.detach_peer_session(&peer_name, sid);
+        }
     }
     input_task.abort();
     file_task.abort();
+    input.close("session_ended");
     result
-}
-
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    hasher.finish()
 }
 
 #[derive(Debug, Clone, Copy)]

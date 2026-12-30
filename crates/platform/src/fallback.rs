@@ -20,3 +20,7 @@ pub fn start_input_capture() -> Result<(CaptureHandle, mpsc::UnboundedReceiver<C
         "input capture not yet implemented on this OS".into(),
     ))
 }
+
+pub fn clipboard_change_count() -> Option<u64> {
+    None
+}

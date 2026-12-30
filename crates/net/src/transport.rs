@@ -19,6 +19,22 @@ const STREAM_TAG_FILE: u8 = 2;
 const STREAM_TAG_STORAGE_RPC: u8 = 3;
 const STREAM_TAG_STORAGE_EVENTS: u8 = 4;
 const FILE_CHUNK_BYTES: usize = 64 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+
+fn build_transport_config() -> TransportConfig {
+    let mut transport = TransportConfig::default();
+    transport.datagram_receive_buffer_size(Some(256 * 1024));
+    transport.max_concurrent_bidi_streams(512u32.into());
+    transport.max_concurrent_uni_streams(256u32.into());
+    transport.stream_receive_window((4 * 1024 * 1024u32).into());
+    transport.receive_window((16 * 1024 * 1024u32).into());
+    transport.send_window(16 * 1024 * 1024);
+    transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    if let Ok(timeout) = Duration::from_secs(60).try_into() {
+        transport.max_idle_timeout(Some(timeout));
+    }
+    transport
+}
 
 #[allow(deprecated)]
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -226,6 +242,14 @@ pub struct InputChannel {
 }
 
 impl InputChannel {
+    pub fn close(&self, reason: &str) {
+        self.connection.close(0u32.into(), reason.as_bytes());
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.connection.close_reason().is_some()
+    }
+
     pub fn send(&self, event: &InputEvent) -> Result<(), NetError> {
         let bytes = encode_datagram(event)?;
         self.connection.send_datagram(Bytes::from(bytes))?;
@@ -332,6 +356,10 @@ impl PeerSession {
         self.peer_fingerprint.as_deref()
     }
 
+    pub fn close(&self, reason: &str) {
+        self.input.close(reason);
+    }
+
     pub fn split(self) -> (ControlChannel, InputChannel) {
         (self.control, self.input)
     }
@@ -368,16 +396,7 @@ impl QuicServer {
         let quic_tls = QuicServerConfig::try_from(tls)
             .map_err(|e| rustls::Error::General(e.to_string()))?;
         let mut server_config = ServerConfig::with_crypto(Arc::new(quic_tls));
-
-        let mut transport = TransportConfig::default();
-        transport.datagram_receive_buffer_size(Some(65536));
-        transport.max_concurrent_bidi_streams(256u32.into());
-        transport.max_concurrent_uni_streams(256u32.into());
-        transport.keep_alive_interval(Some(Duration::from_secs(5)));
-        if let Ok(timeout) = Duration::from_secs(20).try_into() {
-            transport.max_idle_timeout(Some(timeout));
-        }
-        server_config.transport_config(Arc::new(transport));
+        server_config.transport_config(Arc::new(build_transport_config()));
 
         let endpoint = Endpoint::server(server_config, addr)?;
         Ok(Self { endpoint })
@@ -419,16 +438,7 @@ impl QuicClient {
         let quic_tls = QuicClientConfig::try_from(tls)
             .map_err(|e| rustls::Error::General(e.to_string()))?;
         let mut client_config = ClientConfig::new(Arc::new(quic_tls));
-
-        let mut transport = TransportConfig::default();
-        transport.datagram_receive_buffer_size(Some(65536));
-        transport.max_concurrent_bidi_streams(256u32.into());
-        transport.max_concurrent_uni_streams(256u32.into());
-        transport.keep_alive_interval(Some(Duration::from_secs(5)));
-        if let Ok(timeout) = Duration::from_secs(20).try_into() {
-            transport.max_idle_timeout(Some(timeout));
-        }
-        client_config.transport_config(Arc::new(transport));
+        client_config.transport_config(Arc::new(build_transport_config()));
 
         let bind_addr = match addr {
             SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
@@ -437,16 +447,27 @@ impl QuicClient {
         let mut endpoint = Endpoint::client(bind_addr)?;
         endpoint.set_default_client_config(client_config);
 
-        let connection = endpoint.connect(addr, "desksplice.local")?.await?;
-        let peer_fingerprint = verifier.observed_fingerprint();
-        let (mut send, recv) = connection.open_bi().await?;
-        // Flush a 3-byte magic so the peer's accept_bi() completes immediately.
-        send.write_all(b"DS1").await?;
-        Ok(PeerSession {
-            control: ControlChannel { send, recv },
-            input: InputChannel { connection },
-            peer_fingerprint,
-        })
+        let connect_fut = async {
+            let connection = endpoint.connect(addr, "desksplice.local")?.await?;
+            let peer_fingerprint = verifier.observed_fingerprint();
+            let (mut send, recv) = connection.open_bi().await?;
+            // Flush a 3-byte magic so the peer's accept_bi() completes immediately.
+            send.write_all(b"DS1").await?;
+            Ok::<_, NetError>(PeerSession {
+                control: ControlChannel { send, recv },
+                input: InputChannel { connection },
+                peer_fingerprint,
+            })
+        };
+
+        tokio::time::timeout(CONNECT_TIMEOUT, connect_fut)
+            .await
+            .map_err(|_| {
+                NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("QUIC connect to {addr} timed out"),
+                ))
+            })?
     }
 }
 

@@ -68,11 +68,13 @@ interface RemoteWindow {
   rect: { x: number; y: number; width: number; height: number };
 }
 
-interface ShareConfig {
+interface LocalShareStatus {
   id: string;
   name: string;
   path: string;
   read_only: boolean;
+  accessible: boolean;
+  error?: string | null;
 }
 
 interface ShareInfo {
@@ -81,6 +83,14 @@ interface ShareInfo {
   read_only: boolean;
   total_bytes: number;
   free_bytes: number;
+}
+
+interface RemotePeerShares {
+  peer_name: string;
+  shares: ShareInfo[];
+  status: "syncing" | "ready" | "reconnecting" | "error";
+  error?: string | null;
+  last_synced_ms?: number | null;
 }
 
 interface MountStatus {
@@ -93,8 +103,9 @@ interface MountStatus {
 
 interface StorageStatus {
   mount: MountStatus;
-  local_shares: ShareConfig[];
-  remote_peers: { peer_name: string; shares: ShareInfo[] }[];
+  local_shares: LocalShareStatus[];
+  remote_peers: RemotePeerShares[];
+  active_storage_peers: number;
 }
 
 const EDGE_SLOTS: { edge: Edge; gridArea: string }[] = [
@@ -121,6 +132,8 @@ export default function App() {
   const [activity, setActivity] = useState<string[]>([]);
   const [thumbnails, setThumbnails] = useState<Partial<Record<Edge, string>>>({});
   const [storage, setStorage] = useState<StorageStatus | null>(null);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [refreshingShares, setRefreshingShares] = useState(false);
   const [windowPicker, setWindowPicker] = useState<{
     peer: TrustedPeer;
     monitors: RemoteMonitor[];
@@ -166,8 +179,21 @@ export default function App() {
 
   useEffect(() => {
     refresh();
-    const timer = setInterval(refresh, 2500);
-    return () => clearInterval(timer);
+    const timer = setInterval(() => {
+      if (!document.hidden) {
+        refresh();
+      }
+    }, 2500);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        refresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, []);
 
   useEffect(() => {
@@ -329,41 +355,80 @@ export default function App() {
   }
 
   async function addStorageShare() {
+    setStorageError(null);
     try {
-      const added = await invoke<ShareConfig | null>("pick_and_add_share", { readOnly: false });
+      const added = await invoke<LocalShareStatus | null>("pick_and_add_share", { readOnly: false });
       if (added) {
         logEvent(`Shared "${added.name}" across connected devices`);
         await refresh();
       }
     } catch (err) {
-      logEvent(`Share failed: ${err}`);
+      const msg = `Share failed: ${err}`;
+      setStorageError(msg);
+      logEvent(msg);
     }
   }
 
   async function removeStorageShare(id: string) {
+    setStorageError(null);
     try {
       await invoke("remove_share", { id });
       logEvent(`Stopped sharing "${id}"`);
       await refresh();
     } catch (err) {
-      logEvent(`Remove share failed: ${err}`);
+      const msg = `Remove share failed: ${err}`;
+      setStorageError(msg);
+      logEvent(msg);
     }
   }
 
-  async function toggleShareReadOnly(share: ShareConfig) {
+  async function toggleShareReadOnly(share: LocalShareStatus) {
+    setStorageError(null);
     try {
       await invoke("toggle_share_readonly", { id: share.id, readOnly: !share.read_only });
       logEvent(`"${share.name}" is now ${!share.read_only ? "Read-Only" : "Read-Write"}`);
       await refresh();
     } catch (err) {
-      logEvent(`Update share failed: ${err}`);
+      const msg = `Update share failed: ${err}`;
+      setStorageError(msg);
+      logEvent(msg);
+    }
+  }
+
+  async function refreshRemoteShares() {
+    setRefreshingShares(true);
+    setStorageError(null);
+    try {
+      const updated = await invoke<StorageStatus>("refresh_remote_shares");
+      setStorage(updated);
+      const failed = updated.remote_peers.filter((p) => p.status === "error");
+      if (failed.length > 0) {
+        const msg = failed
+          .map((p) => `${p.peer_name}: ${p.error || "storage sync failed"}`)
+          .join(" · ");
+        setStorageError(msg);
+        logEvent(`Refresh shares error — ${msg}`);
+      } else {
+        const totalShares = updated.remote_peers.reduce((sum, p) => sum + p.shares.length, 0);
+        logEvent(`Synced ${totalShares} shared folder(s) from ${updated.remote_peers.length} connected device(s)`);
+      }
+    } catch (err) {
+      const msg = `Refresh shares failed: ${err}`;
+      setStorageError(msg);
+      logEvent(msg);
+    } finally {
+      setRefreshingShares(false);
     }
   }
 
   async function mountOrRemountStorage() {
+    setStorageError(null);
     try {
       logEvent("Mounting DeskSplice native drive...");
       const res = await invoke<MountStatus>("remount_storage", { mountPoint: null });
+      if (!res.mounted) {
+        setStorageError(res.error || "Mount did not complete");
+      }
       logEvent(
         res.mounted
           ? `Mounted native drive at ${res.mount_point} (${res.protocol})`
@@ -371,16 +436,21 @@ export default function App() {
       );
       await refresh();
     } catch (err) {
-      logEvent(`Mount failed: ${err}`);
+      const msg = `Mount failed: ${err}`;
+      setStorageError(msg);
+      logEvent(msg);
     }
   }
 
   async function openMountedStorage(subpath?: string) {
+    setStorageError(null);
     try {
       await invoke("open_mounted_storage", { subpath: subpath ?? null });
       await refresh();
     } catch (err) {
-      logEvent(`Open drive failed: ${err}`);
+      const msg = `Open drive failed: ${err}`;
+      setStorageError(msg);
+      logEvent(msg);
     }
   }
 
@@ -909,6 +979,13 @@ export default function App() {
                 : `Open in ${local?.os === "MacOs" ? "Finder" : "File Explorer"}`}
             </button>
             <button onClick={addStorageShare}>+ Share SSD / Folder</button>
+            <button
+              className="secondary"
+              disabled={refreshingShares}
+              onClick={refreshRemoteShares}
+            >
+              {refreshingShares ? "Syncing..." : "Refresh Shares"}
+            </button>
             {storage?.mount.mounted && (
               <button className="secondary" onClick={mountOrRemountStorage}>
                 Reconnect Drive
@@ -916,6 +993,15 @@ export default function App() {
             )}
           </div>
         </div>
+
+        {storageError && (
+          <div className="error-banner">
+            <span>⚠ {storageError}</span>
+            <button className="secondary" onClick={() => setStorageError(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
 
         <div className="grid" style={{ marginTop: 12 }}>
           <div>
@@ -926,12 +1012,26 @@ export default function App() {
               </div>
             ) : (
               storage.local_shares.map((s) => (
-                <div key={s.id} className="peer-row">
-                  <div>
-                    <strong>{s.name}</strong>
+                <div key={s.id} className="peer-row" style={{ alignItems: "flex-start" }}>
+                  <div style={{ flex: 1 }}>
+                    <div className="title-row">
+                      <strong>{s.name}</strong>
+                      {s.accessible ? (
+                        <span className="pill ok">
+                          {storage.active_storage_peers > 0
+                            ? `Shared · ${storage.active_storage_peers} peer${storage.active_storage_peers === 1 ? "" : "s"}`
+                            : "Ready (no peer connected)"}
+                        </span>
+                      ) : (
+                        <span className="pill error">Unavailable</span>
+                      )}
+                    </div>
                     <div className="meta">
                       {s.path} · {s.read_only ? "Read-Only" : "Read-Write"}
                     </div>
+                    {!s.accessible && s.error && (
+                      <div className="meta error-text">⚠ {s.error}</div>
+                    )}
                   </div>
                   <div className="peer-actions">
                     <label className="auto-toggle">
@@ -962,9 +1062,48 @@ export default function App() {
               storage.remote_peers.map((rp) => (
                 <div key={rp.peer_name} className="peer-row" style={{ alignItems: "flex-start" }}>
                   <div style={{ flex: 1 }}>
-                    <strong>{rp.peer_name}</strong>
-                    {rp.shares.length === 0 ? (
-                      <div className="meta">No folders shared on {rp.peer_name} yet.</div>
+                    <div className="title-row">
+                      <strong>{rp.peer_name}</strong>
+                      {rp.status === "syncing" && (
+                        <span className="pill warn">Syncing...</span>
+                      )}
+                      {rp.status === "reconnecting" && (
+                        <span className="pill warn">Reconnecting...</span>
+                      )}
+                      {rp.status === "error" && (
+                        <span className="pill error">Connection Error</span>
+                      )}
+                      {rp.status === "ready" && (
+                        <span className="pill ok">
+                          {rp.shares.length} {rp.shares.length === 1 ? "share" : "shares"}
+                        </span>
+                      )}
+                    </div>
+                    {rp.status === "reconnecting" && rp.shares.length > 0 && (
+                      <div className="meta" style={{ marginTop: 4 }}>
+                        Connection interrupted — keeping drives mounted while reconnecting...
+                      </div>
+                    )}
+                    {rp.status === "syncing" ? (
+                      <div className="meta">Syncing shared folders from {rp.peer_name}...</div>
+                    ) : rp.status === "error" ? (
+                      <div style={{ marginTop: 6 }}>
+                        <div className="meta error-text">
+                          ⚠ {rp.error || `Could not reach storage service on ${rp.peer_name}.`}
+                        </div>
+                        <button
+                          className="secondary"
+                          style={{ marginTop: 6 }}
+                          disabled={refreshingShares}
+                          onClick={refreshRemoteShares}
+                        >
+                          Retry Sync
+                        </button>
+                      </div>
+                    ) : rp.shares.length === 0 ? (
+                      <div className="meta">
+                        Connected — no accessible folders shared on {rp.peer_name} yet.
+                      </div>
                     ) : (
                       rp.shares.map((sh) => (
                         <div
