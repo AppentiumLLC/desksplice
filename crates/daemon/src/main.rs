@@ -227,6 +227,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 fingerprint,
                 edge: peer_edge.into(),
                 auto_connect: false,
+                auto_connect_storage: false,
                 swap_cmd_ctrl: true,
                 reverse_scroll: false,
                 allow_elevated: false,

@@ -25,6 +25,8 @@ pub struct TrustedPeer {
     pub edge: ScreenEdge,
     #[serde(default)]
     pub auto_connect: bool,
+    #[serde(default)]
+    pub auto_connect_storage: bool,
     #[serde(default = "default_true")]
     pub swap_cmd_ctrl: bool,
     #[serde(default)]
@@ -224,6 +226,7 @@ mod tests {
             fingerprint: "AA:BB:CC".into(),
             edge: ScreenEdge::Right,
             auto_connect: true,
+            auto_connect_storage: false,
             swap_cmd_ctrl: true,
             reverse_scroll: true,
             allow_elevated: true,
@@ -253,6 +256,7 @@ mod tests {
             fingerprint: "".into(),
             edge: ScreenEdge::Right,
             auto_connect: false,
+            auto_connect_storage: false,
             swap_cmd_ctrl: true,
             reverse_scroll: false,
             allow_elevated: false,
@@ -263,6 +267,7 @@ mod tests {
             fingerprint: "AA:BB:CC".into(),
             edge: ScreenEdge::Right,
             auto_connect: true,
+            auto_connect_storage: false,
             swap_cmd_ctrl: true,
             reverse_scroll: false,
             allow_elevated: false,
@@ -278,6 +283,7 @@ mod tests {
             fingerprint: "".into(),
             edge: ScreenEdge::Left,
             auto_connect: true,
+            auto_connect_storage: false,
             swap_cmd_ctrl: true,
             reverse_scroll: true,
             allow_elevated: false,
@@ -296,6 +302,7 @@ mod tests {
             fingerprint: "AA:BB:CC".into(),
             edge: ScreenEdge::Top,
             auto_connect: true,
+            auto_connect_storage: false,
             swap_cmd_ctrl: true,
             reverse_scroll: false,
             allow_elevated: false,
@@ -310,5 +317,26 @@ mod tests {
         }
         assert!(updated);
         assert_eq!(cfg.peers[0].addr, new_addr);
+    }
+
+    #[test]
+    fn auto_connect_storage_defaults_false_and_roundtrips_true() {
+        let legacy_toml = r#"
+[[peers]]
+name = "legacy-mac"
+addr = "192.168.0.102:41820"
+fingerprint = "AA:BB:CC"
+edge = "Top"
+auto_connect = true
+"#;
+        let parsed: AppConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(parsed.peers.len(), 1);
+        assert!(!parsed.peers[0].auto_connect_storage);
+
+        let mut updated = parsed;
+        updated.peers[0].auto_connect_storage = true;
+        let raw = toml::to_string_pretty(&updated).unwrap();
+        let reparsed: AppConfig = toml::from_str(&raw).unwrap();
+        assert!(reparsed.peers[0].auto_connect_storage);
     }
 }

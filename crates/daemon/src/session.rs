@@ -22,7 +22,11 @@ const EDGE_INSET: i32 = 8;
 
 #[derive(Debug, Clone)]
 pub enum HostSessionEvent {
-    PeerIdentified { name: String, os: OsKind },
+    PeerIdentified {
+        name: String,
+        os: OsKind,
+        storage_only: bool,
+    },
     StreamingChanged(bool),
 }
 
@@ -149,6 +153,24 @@ pub async fn run_host_session_with_storage(
     .await
 }
 
+pub async fn run_host_session_with_storage_host(
+    session: PeerSession,
+    local_info: PeerInfo,
+    events_tx: mpsc::UnboundedSender<HostSessionEvent>,
+    storage_host: StorageHost,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_session_inner(
+        session,
+        local_info,
+        ScreenEdge::Left,
+        false,
+        Some(events_tx),
+        Some(storage_host),
+        None,
+    )
+    .await
+}
+
 pub async fn run_peer_session(
     session: PeerSession,
     local_info: PeerInfo,
@@ -181,7 +203,11 @@ async fn run_session_inner(
 
     let local_display = virtual_desktop_bounds();
     let clipboard = ClipboardService::global();
-    let mut clip_rx = clipboard.subscribe();
+    let mut clip_rx: Option<broadcast::Receiver<ClipboardContent>> = if enable_local_capture {
+        Some(clipboard.subscribe())
+    } else {
+        None
+    };
 
     let (capture_handle, mut capture_rx): (Option<CaptureHandle>, mpsc::UnboundedReceiver<CaptureEvent>) =
         if enable_local_capture {
@@ -212,14 +238,16 @@ async fn run_session_inner(
     let input_remote_cursor = remote_cursor.clone();
     let input_allow_elevated = allow_elevated.clone();
     let input_task = tokio::spawn(async move {
-        let mut injector = match SystemInputInjector::new() {
-            Ok(inj) => Some(inj),
-            Err(err) => {
-                warn!("input injector unavailable ({err}); remote control input will be ignored");
-                None
-            }
-        };
+        let mut injector: Option<SystemInputInjector> = None;
         while let Ok(ev) = input_recv_ch.recv().await {
+            if injector.is_none() {
+                match SystemInputInjector::new() {
+                    Ok(inj) => injector = Some(inj),
+                    Err(err) => {
+                        warn!("input injector unavailable ({err}); remote control input will be ignored");
+                    }
+                }
+            }
             if let Some(inj) = injector.as_mut() {
                 inj.set_allow_elevated(input_allow_elevated.load(Ordering::SeqCst));
                 if let Err(err) = inj.inject(ev.clone()) {
@@ -332,14 +360,19 @@ async fn run_session_inner(
                     break Err(Box::new(err));
                 }
             }
-            ev = clip_rx.recv() => {
+            ev = async {
+                match clip_rx.as_mut() {
+                    Some(rx) => Some(rx.recv().await),
+                    None => std::future::pending().await,
+                }
+            } => {
                 match ev {
-                    Ok(ClipboardContent::Text(text)) => {
+                    Some(Ok(ClipboardContent::Text(text))) => {
                         if let Err(err) = control.send(&ControlMessage::ClipboardText(text)).await {
                             break Err(Box::new(err));
                         }
                     }
-                    Ok(ClipboardContent::ImagePng { width, height, png }) => {
+                    Some(Ok(ClipboardContent::ImagePng { width, height, png })) => {
                         if let Err(err) = control
                             .send(&ControlMessage::ClipboardImage { width, height, png })
                             .await
@@ -347,8 +380,9 @@ async fn run_session_inner(
                             break Err(Box::new(err));
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_))
-                    | Err(broadcast::error::RecvError::Closed) => {}
+                    Some(Err(broadcast::error::RecvError::Lagged(_)))
+                    | Some(Err(broadcast::error::RecvError::Closed))
+                    | None => {}
                 }
             }
             Some(cap) = capture_rx.recv() => {
@@ -391,8 +425,12 @@ async fn run_session_inner(
                 };
                 match msg {
                     ControlMessage::Hello(peer) => {
+                        let storage_only = peer.displays.is_empty();
+                        if !storage_only && clip_rx.is_none() {
+                            clip_rx = Some(clipboard.subscribe());
+                        }
                         info!(
-                            "connected to {} ({:?}, displays={:?})",
+                            "connected to {} ({:?}, storage_only={storage_only}, displays={:?})",
                             peer.name, peer.os, peer.displays
                         );
                         *remote_peer_name.lock().unwrap() = Some(peer.name.clone());
@@ -429,6 +467,7 @@ async fn run_session_inner(
                             let _ = tx.send(HostSessionEvent::PeerIdentified {
                                 name: peer.name,
                                 os: peer.os,
+                                storage_only,
                             });
                         }
                     }

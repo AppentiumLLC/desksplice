@@ -49,6 +49,7 @@ interface TrustedPeer {
   fingerprint: string;
   edge: Edge;
   auto_connect: boolean;
+  auto_connect_storage?: boolean;
   swap_cmd_ctrl: boolean;
   reverse_scroll: boolean;
   allow_elevated: boolean;
@@ -101,10 +102,20 @@ interface MountStatus {
   error?: string | null;
 }
 
+interface StoragePeerConnInfo {
+  peer_name: string;
+  addr: string;
+  remote_name?: string | null;
+  connected: boolean;
+  reconnecting: boolean;
+  latency_ms?: number | null;
+}
+
 interface StorageStatus {
   mount: MountStatus;
   local_shares: LocalShareStatus[];
   remote_peers: RemotePeerShares[];
+  storage_connections: Record<string, StoragePeerConnInfo>;
   active_storage_peers: number;
 }
 
@@ -242,6 +253,7 @@ export default function App() {
           fingerprint: fingerprint.trim(),
           edge,
           auto_connect: false,
+          auto_connect_storage: false,
           swap_cmd_ctrl: true,
           reverse_scroll: false,
           allow_elevated: false,
@@ -266,6 +278,7 @@ export default function App() {
           fingerprint: lan.fingerprint || "",
           edge,
           auto_connect: false,
+          auto_connect_storage: false,
           swap_cmd_ctrl: true,
           reverse_scroll: false,
           allow_elevated: false,
@@ -319,8 +332,52 @@ export default function App() {
 
   async function disconnectEdge(peerEdge: Edge) {
     await invoke("disconnect_edge", { edge: peerEdge });
-    logEvent(`Disconnected ${peerEdge} edge`);
+    logEvent(`Disconnected ${peerEdge} edge (shared disks unaffected)`);
     await refresh();
+  }
+
+  async function connectStoragePeer(peer: TrustedPeer) {
+    setStorageError(null);
+    logEvent(`Connecting storage to ${peer.name}...`);
+    try {
+      await invoke("connect_storage_peer", {
+        name: peer.name,
+        addr: peer.addr,
+        fingerprint: peer.fingerprint || null,
+      });
+      logEvent(`Storage connected to ${peer.name}`);
+      await refresh();
+    } catch (err) {
+      const msg = `Storage connect failed (${peer.name}): ${err}`;
+      setStorageError(msg);
+      logEvent(msg);
+    }
+  }
+
+  async function disconnectStoragePeer(peer: TrustedPeer) {
+    setStorageError(null);
+    try {
+      await invoke("disconnect_storage_peer", { name: peer.name });
+      logEvent(`Disconnected storage from ${peer.name} (screen edge unaffected)`);
+      await refresh();
+    } catch (err) {
+      const msg = `Storage disconnect failed: ${err}`;
+      setStorageError(msg);
+      logEvent(msg);
+    }
+  }
+
+  async function toggleStorageAutoConnect(peer: TrustedPeer) {
+    const next = !peer.auto_connect_storage;
+    try {
+      await invoke("set_storage_auto_connect", { name: peer.name, enabled: next });
+      logEvent(`${next ? "Enabled" : "Disabled"} Auto storage connect for ${peer.name}`);
+      await refresh();
+    } catch (err) {
+      const msg = `Could not update storage auto-connect: ${err}`;
+      setStorageError(msg);
+      logEvent(msg);
+    }
   }
 
   async function openScreen(
@@ -1052,44 +1109,92 @@ export default function App() {
           </div>
 
           <div>
-            <h2 style={{ marginTop: 0 }}>Drives From Connected Devices</h2>
-            {!storage || storage.remote_peers.length === 0 ? (
+            <h2 style={{ marginTop: 0 }}>Drives From Paired Devices</h2>
+            {peers.length === 0 && (!storage || storage.remote_peers.length === 0) ? (
               <div className="meta">
-                Connect to another computer above — its shared SSDs and folders will appear here and in{" "}
-                {local?.os === "MacOs" ? "Finder" : "File Explorer"} automatically.
+                Add a computer in <strong>My Computers</strong> above, then connect its storage here independently of screen/input sharing.
               </div>
             ) : (
-              storage.remote_peers.map((rp) => (
-                <div key={rp.peer_name} className="peer-row" style={{ alignItems: "flex-start" }}>
-                  <div style={{ flex: 1 }}>
-                    <div className="title-row">
-                      <strong>{rp.peer_name}</strong>
-                      {rp.status === "syncing" && (
-                        <span className="pill warn">Syncing...</span>
-                      )}
-                      {rp.status === "reconnecting" && (
-                        <span className="pill warn">Reconnecting...</span>
-                      )}
-                      {rp.status === "error" && (
-                        <span className="pill error">Connection Error</span>
-                      )}
-                      {rp.status === "ready" && (
-                        <span className="pill ok">
-                          {rp.shares.length} {rp.shares.length === 1 ? "share" : "shares"}
-                        </span>
-                      )}
+              peers.map((peer) => {
+                const conn = storage?.storage_connections?.[peer.name.toLowerCase()];
+                const remoteShares = storage?.remote_peers.find(
+                  (rp) =>
+                    (conn?.remote_name &&
+                      rp.peer_name.toLowerCase() === conn.remote_name.toLowerCase()) ||
+                    rp.peer_name.toLowerCase() === peer.name.toLowerCase(),
+                );
+                const isConnected = Boolean(conn?.connected);
+                const isReconnecting =
+                  Boolean(conn?.reconnecting) || remoteShares?.status === "reconnecting";
+                return (
+                  <div
+                    key={peer.name}
+                    className="peer-row"
+                    style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div className="title-row">
+                        <strong>{peer.name}</strong>
+                        {isReconnecting ? (
+                          <span className="pill warn">Reconnecting...</span>
+                        ) : isConnected && remoteShares?.status === "ready" ? (
+                          <span className="pill ok">
+                            {remoteShares.shares.length}{" "}
+                            {remoteShares.shares.length === 1 ? "share" : "shares"}
+                            {conn?.latency_ms !== undefined && conn?.latency_ms !== null
+                              ? ` · ${conn.latency_ms} ms`
+                              : ""}
+                          </span>
+                        ) : isConnected && (!remoteShares || remoteShares.status === "syncing") ? (
+                          <span className="pill warn">Syncing...</span>
+                        ) : remoteShares?.status === "error" ? (
+                          <span className="pill error">Connection Error</span>
+                        ) : (
+                          <span className="meta">Storage disconnected</span>
+                        )}
+                      </div>
+                      <div className="peer-actions">
+                        {isConnected || isReconnecting ? (
+                          <button
+                            className="danger"
+                            onClick={() => disconnectStoragePeer(peer)}
+                          >
+                            Disconnect
+                          </button>
+                        ) : (
+                          <button onClick={() => connectStoragePeer(peer)}>Connect</button>
+                        )}
+                        <label className="auto-toggle">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(peer.auto_connect_storage)}
+                            onChange={() => toggleStorageAutoConnect(peer)}
+                          />
+                          Auto
+                        </label>
+                      </div>
                     </div>
-                    {rp.status === "reconnecting" && rp.shares.length > 0 && (
-                      <div className="meta" style={{ marginTop: 4 }}>
+
+                    {isReconnecting && remoteShares && remoteShares.shares.length > 0 && (
+                      <div className="meta">
                         Connection interrupted — keeping drives mounted while reconnecting...
                       </div>
                     )}
-                    {rp.status === "syncing" ? (
-                      <div className="meta">Syncing shared folders from {rp.peer_name}...</div>
-                    ) : rp.status === "error" ? (
-                      <div style={{ marginTop: 6 }}>
+
+                    {remoteShares?.status === "error" ? (
+                      <div>
                         <div className="meta error-text">
-                          ⚠ {rp.error || `Could not reach storage service on ${rp.peer_name}.`}
+                          ⚠{" "}
+                          {remoteShares.error ||
+                            `Could not reach storage service on ${peer.name}.`}
                         </div>
                         <button
                           className="secondary"
@@ -1100,35 +1205,34 @@ export default function App() {
                           Retry Sync
                         </button>
                       </div>
-                    ) : rp.shares.length === 0 ? (
+                    ) : isConnected && remoteShares && remoteShares.shares.length === 0 ? (
                       <div className="meta">
-                        Connected — no accessible folders shared on {rp.peer_name} yet.
+                        Connected — no accessible folders shared on {peer.name} yet.
                       </div>
-                    ) : (
-                      rp.shares.map((sh) => (
+                    ) : remoteShares && remoteShares.shares.length > 0 ? (
+                      remoteShares.shares.map((sh) => (
                         <div
                           key={sh.id}
                           style={{
                             display: "flex",
                             justifyContent: "space-between",
                             alignItems: "center",
-                            marginTop: 6,
                           }}
                         >
                           <div className="meta">
                             <strong>{sh.name}</strong> · {sh.read_only ? "Read-Only" : "Read-Write"}
                           </div>
                           <button
-                            onClick={() => openMountedStorage(`${rp.peer_name}/${sh.id}`)}
+                            onClick={() => openMountedStorage(`${remoteShares.peer_name}/${sh.id}`)}
                           >
                             Open
                           </button>
                         </div>
                       ))
-                    )}
+                    ) : null}
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>

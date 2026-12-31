@@ -2,7 +2,8 @@
 
 use desksplice_daemon::config::{AppConfig, TrustedPeer, decode_invite, encode_invite};
 use desksplice_daemon::hub::HubController;
-use desksplice_daemon::session::{HostSessionEvent, run_host_session_with_storage};
+use desksplice_daemon::session::{HostSessionEvent, run_host_session_with_storage_host};
+use desksplice_daemon::storage_conn::{StorageController, StoragePeerConnInfo};
 use desksplice_net::{
     DeviceIdentity, LanDiscovery, QuicClient, QuicServer, local_lan_ip, select_best_lan_ip,
 };
@@ -77,6 +78,7 @@ struct StorageStatusDto {
     mount: MountStatus,
     local_shares: Vec<LocalShareStatus>,
     remote_peers: Vec<RemotePeerShares>,
+    storage_connections: HashMap<String, StoragePeerConnInfo>,
     active_storage_peers: usize,
 }
 
@@ -89,6 +91,7 @@ struct AppState {
     lan_peers: Arc<Mutex<HashMap<String, LanPeerDto>>>,
     incoming_clients: Arc<Mutex<HashMap<String, IncomingClientEntry>>>,
     hub: HubController,
+    storage_ctrl: StorageController,
     storage_host: StorageHost,
     storage_mesh: StorageMesh,
     mount_handle: Arc<Mutex<Option<MountHandle>>>,
@@ -320,6 +323,7 @@ async fn add_from_invite(
         fingerprint: fingerprint.clone(),
         edge,
         auto_connect: true,
+        auto_connect_storage: false,
         swap_cmd_ctrl: true,
         reverse_scroll: false,
         allow_elevated: false,
@@ -408,7 +412,8 @@ fn save_trusted_peer(state: State<'_, AppState>, mut peer: TrustedPeer) -> Resul
 }
 
 #[tauri::command]
-fn remove_trusted_peer(name: String) -> Result<(), String> {
+fn remove_trusted_peer(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    state.storage_ctrl.disconnect(&name);
     let mut cfg = AppConfig::load();
     cfg.peers.retain(|p| p.name != name);
     cfg.save().map_err(|e| e.to_string())
@@ -621,13 +626,58 @@ fn build_storage_status(state: &AppState) -> StorageStatusDto {
         });
     let local_shares = state.storage_host.shares_status();
     let remote_peers = state.storage_mesh.list_remote_peers();
+    let storage_connections = state.storage_ctrl.connection_statuses();
     let active_storage_peers = state.storage_host.active_peer_count();
     StorageStatusDto {
         mount,
         local_shares,
         remote_peers,
+        storage_connections,
         active_storage_peers,
     }
+}
+
+#[tauri::command]
+async fn connect_storage_peer(
+    state: State<'_, AppState>,
+    name: String,
+    addr: String,
+    fingerprint: Option<String>,
+) -> Result<(), String> {
+    let socket: SocketAddr = addr.parse().map_err(|e| format!("invalid address: {e}"))?;
+    let fp = resolve_fingerprint(socket, fingerprint);
+    let session = QuicClient::connect(socket, fp)
+        .await
+        .map_err(|e| format!("storage connection failed: {e}"))?;
+    if let Some(observed_fp) = session.peer_fingerprint() {
+        AppConfig::save_observed_fingerprint(socket, observed_fp);
+    }
+    state.storage_ctrl.attach(name, addr, session);
+    Ok(())
+}
+
+#[tauri::command]
+fn disconnect_storage_peer(state: State<'_, AppState>, name: String) {
+    state.storage_ctrl.disconnect(&name);
+}
+
+#[tauri::command]
+fn set_storage_auto_connect(
+    state: State<'_, AppState>,
+    name: String,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut cfg = AppConfig::load();
+    for peer in &mut cfg.peers {
+        if peer.name.eq_ignore_ascii_case(&name) {
+            peer.auto_connect_storage = enabled;
+        }
+    }
+    cfg.save().map_err(|e| e.to_string())?;
+    if enabled {
+        state.storage_ctrl.wake_reconnect();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -883,11 +933,10 @@ fn main() {
         displays: vec![primary_display()],
     };
     let hub = tauri::async_runtime::block_on(async {
-        HubController::start_with_storage(
-            initial_info,
-            Some(storage_host.clone()),
-            Some(storage_mesh.clone()),
-        )
+        HubController::start(initial_info.clone())
+    });
+    let storage_ctrl = tauri::async_runtime::block_on(async {
+        StorageController::start(initial_info, storage_mesh.clone())
     });
 
     let discovery = LanDiscovery::new().ok();
@@ -934,7 +983,6 @@ fn main() {
     let incoming_map = incoming_clients.clone();
     let next_incoming_id = Arc::new(AtomicU64::new(1));
     let host_storage = storage_host.clone();
-    let mesh_storage = storage_mesh.clone();
     tauri::async_runtime::spawn(async move {
         let bind_addr: SocketAddr = ([0, 0, 0, 0], DEFAULT_PORT).into();
         let Ok(server) = QuicServer::bind(bind_addr, &identity) else {
@@ -956,13 +1004,21 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 while let Some(ev) = ev_rx.recv().await {
                     let mut guard = map_for_events.lock().unwrap();
-                    if let Some(entry) = guard.get_mut(&id_for_events) {
-                        match ev {
-                            HostSessionEvent::PeerIdentified { name, os } => {
+                    match ev {
+                        HostSessionEvent::PeerIdentified {
+                            name,
+                            os,
+                            storage_only,
+                        } => {
+                            if storage_only {
+                                guard.remove(&id_for_events);
+                            } else if let Some(entry) = guard.get_mut(&id_for_events) {
                                 entry.dto.name = name;
                                 entry.dto.os = format!("{os:?}");
                             }
-                            HostSessionEvent::StreamingChanged(active) => {
+                        }
+                        HostSessionEvent::StreamingChanged(active) => {
+                            if let Some(entry) = guard.get_mut(&id_for_events) {
                                 entry.dto.streaming = active;
                             }
                         }
@@ -973,14 +1029,12 @@ fn main() {
             let map_for_cleanup = incoming_map.clone();
             let id_for_cleanup = id.clone();
             let sess_storage_host = host_storage.clone();
-            let sess_storage_mesh = mesh_storage.clone();
             let handle = tauri::async_runtime::spawn(async move {
-                let _ = run_host_session_with_storage(
+                let _ = run_host_session_with_storage_host(
                     session,
                     local_info,
                     ev_tx,
                     sess_storage_host,
-                    sess_storage_mesh,
                 )
                 .await;
                 map_for_cleanup.lock().unwrap().remove(&id_for_cleanup);
@@ -1072,6 +1126,65 @@ fn main() {
         }
     });
 
+    let auto_storage = storage_ctrl.clone();
+    tauri::async_runtime::spawn(async move {
+        use std::time::{Duration, Instant};
+        let mut backoff_by_addr: HashMap<SocketAddr, (Instant, Duration)> = HashMap::new();
+        loop {
+            let woke_from_trigger = tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => false,
+                _ = auto_storage.notified_reconnect_trigger() => true,
+            };
+            if woke_from_trigger {
+                backoff_by_addr.clear();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let now = Instant::now();
+            let mut join_set = tokio::task::JoinSet::new();
+
+            for peer in AppConfig::load().peers {
+                let should_connect = peer.auto_connect_storage || auto_storage.is_desired(&peer.name);
+                if !should_connect || auto_storage.is_connected(&peer.name) {
+                    backoff_by_addr.remove(&peer.addr);
+                    continue;
+                }
+                if let Some((next_try_at, _)) = backoff_by_addr.get(&peer.addr)
+                    && now < *next_try_at
+                {
+                    continue;
+                }
+                let fp = if peer.fingerprint.trim().is_empty() {
+                    None
+                } else {
+                    Some(peer.fingerprint.clone())
+                };
+                join_set.spawn(async move {
+                    let res = QuicClient::connect(peer.addr, fp).await;
+                    (peer, res)
+                });
+            }
+
+            while let Some(Ok((peer, res))) = join_set.join_next().await {
+                match res {
+                    Ok(session) => {
+                        if let Some(observed_fp) = session.peer_fingerprint() {
+                            AppConfig::save_observed_fingerprint(peer.addr, observed_fp);
+                        }
+                        backoff_by_addr.remove(&peer.addr);
+                        auto_storage.attach(peer.name, peer.addr.to_string(), session);
+                    }
+                    Err(_) => {
+                        let next_backoff = backoff_by_addr
+                            .get(&peer.addr)
+                            .map(|(_, prev)| (*prev * 2).min(Duration::from_secs(8)))
+                            .unwrap_or_else(|| Duration::from_millis(300));
+                        backoff_by_addr.insert(peer.addr, (Instant::now() + next_backoff, next_backoff));
+                    }
+                }
+            }
+        }
+    });
+
     let state = AppState {
         device_id,
         name,
@@ -1081,6 +1194,7 @@ fn main() {
         lan_peers,
         incoming_clients,
         hub,
+        storage_ctrl,
         storage_host,
         storage_mesh,
         mount_handle: mount_handle.clone(),
@@ -1170,6 +1284,9 @@ fn main() {
             open_downloads_folder,
             open_remote_viewer,
             get_storage_status,
+            connect_storage_peer,
+            disconnect_storage_peer,
+            set_storage_auto_connect,
             refresh_remote_shares,
             pick_and_add_share,
             remove_share,
